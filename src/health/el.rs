@@ -167,9 +167,29 @@ struct HexQuantity(#[serde(deserialize_with = "hex_string")] u64);
 
 /// `net_peerCount` quantity: canonical Ethereum `0x`-prefixed hex string or
 /// non-negative JSON integer (returned by Ethermint / Cosmos EVM clients).
-#[derive(serde::Deserialize)]
-#[serde(transparent)]
-struct PeerCount(#[serde(deserialize_with = "hex_or_u64")] u64);
+#[derive(Clone, Copy)]
+struct PeerCount(u64);
+
+impl<'de> serde::Deserialize<'de> for PeerCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = PeerCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a 0x-prefixed hex quantity string or non-negative integer")
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<PeerCount, E> {
+                Ok(PeerCount(value))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<PeerCount, E> {
+                hex_to_u64(value)
+                    .map(PeerCount)
+                    .ok_or_else(|| E::custom("invalid hex quantity"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
 
 /// Query all three EL JSON-RPC methods in a batch request, maintaining the transport verdict.
 pub(super) async fn el_batch_detect(el: ProbeTarget<'_>) -> Result<ElBatchResult, HealthError> {
@@ -317,23 +337,6 @@ fn hex_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, 
         }
     }
     deserializer.deserialize_str(Hex)
-}
-
-fn hex_or_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    struct HexOrU64;
-    impl serde::de::Visitor<'_> for HexOrU64 {
-        type Value = u64;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a 0x-prefixed hex quantity string or non-negative integer")
-        }
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u64, E> {
-            Ok(value)
-        }
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u64, E> {
-            hex_to_u64(value).ok_or_else(|| E::custom("invalid hex quantity"))
-        }
-    }
-    deserializer.deserialize_any(HexOrU64)
 }
 
 fn hex_to_u64(s: &str) -> Option<u64> {
@@ -689,6 +692,9 @@ mod tests {
             parse_el_quantity(br#"{"jsonrpc":"2.0","id":1,"result":6}"#),
             Err(HealthError::Decode(_))
         ));
+        assert!(
+            serde_json::from_str::<ElBlockResult>(r#"{"number":100,"timestamp":"0x1"}"#).is_err()
+        );
 
         for bad in [
             "-1",
