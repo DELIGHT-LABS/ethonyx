@@ -16,11 +16,12 @@ use crate::transport::{HttpTarget, ProxyClient};
 use super::cl::{cl_peer_count, cl_syncing_status};
 use super::el::el_batch_detect;
 use super::eval::{
-    ClProbe, ClSyncEval, ElSyncEval, LocalProbe, Probe, ReadinessEval, evaluate_readiness_at,
+    ClProbe, ClSyncEval, ElSyncEval, LocalErrorGate, LocalProbe, Probe, ReadinessEval,
+    RetainedCount, RetainedLocal, eval_cl_syncing, eval_el_syncing, evaluate_readiness_at,
     now_unix,
 };
 use super::fetch::ProbeTarget;
-use super::reference::ReferencePoller;
+use super::reference::{ReferencePoller, ReferenceProbe};
 
 /// Source of readiness and health data for `/healthz`, `/readyz`, and `node_health`.
 pub(crate) enum HealthSource {
@@ -64,13 +65,8 @@ impl PollObserver {
         }
     }
 
-    fn observe(
-        &mut self,
-        metrics: &ServerMetrics,
-        probe: &Probe,
-        now: impl FnOnce() -> Option<u64>,
-    ) {
-        let eval = evaluate_readiness_at(self.policy, probe, now);
+    fn observe(&mut self, metrics: &ServerMetrics, probe: &Probe, now: Option<u64>) {
+        let eval = evaluate_readiness_at(self.policy, probe, || now);
         let ready = eval.is_ready();
         let status = if ready { "ready" } else { "not_ready" };
         debug!(status, "health poll");
@@ -91,6 +87,24 @@ impl PollObserver {
             }
             _ => {}
         }
+    }
+
+    fn log_retained_error(&self, local: &LocalProbe, retained: RetainedLocal) {
+        let el_error = retained.el.map(|_| eval_el_syncing(&local.el, None));
+        let cl_error = retained
+            .cl
+            .and(local.cl.as_ref())
+            .map(|cl| eval_cl_syncing(&cl.status, None));
+        let failures = RetainedCount {
+            streak: retained.streak,
+            threshold: self.policy.readyz_error_threshold,
+        };
+        warn!(
+            %failures,
+            el_error = el_error.map(display),
+            cl_error = cl_error.map(display),
+            "transient health probe error (readiness retained)"
+        );
     }
 
     fn record_metrics(&mut self, metrics: &ServerMetrics, probe: &Probe, eval: ReadinessEval<'_>) {
@@ -123,12 +137,17 @@ impl PollObserver {
                 f64::from(eval.cl_sync.is_some_and(ClSyncEval::is_ok)),
             );
             metrics.set_health(G::ClPeers, cl.peers.as_ref().map_or(0.0, |&p| p as f64));
-            let status = cl.status.as_ref().ok();
+            let effective_cl = cl
+                .status
+                .as_ref()
+                .ok()
+                .copied()
+                .or_else(|| probe.retained.and_then(|r| r.cl));
             metrics.set_health(
                 G::ClSyncDistance,
-                status.map_or(0.0, |s| s.sync_distance as f64),
+                effective_cl.map_or(0.0, |s| s.sync_distance as f64),
             );
-            if let Some(status) = status {
+            if let Ok(status) = &cl.status {
                 metrics.set_health(G::ClSlotNumber, status.head_slot as f64);
             }
         }
@@ -145,30 +164,75 @@ impl PollObserver {
 
 struct Publisher {
     tx: watch::Sender<Probe>,
+    gate: LocalErrorGate,
     observer: PollObserver,
 }
 
 impl Publisher {
     fn new(
         policy: HealthPolicy,
-        initial: Probe,
+        local: Arc<LocalProbe>,
+        reference: Option<Arc<ReferenceProbe>>,
         metrics: &ServerMetrics,
         now: impl FnOnce() -> Option<u64>,
     ) -> (Self, watch::Receiver<Probe>) {
+        let mut gate = LocalErrorGate::new();
         let mut observer = PollObserver::new(policy);
-        observer.observe(metrics, &initial, now);
+        let now_val = policy.strict.and_then(|_| now());
+        let retained = gate.on_local_poll(&local, reference.as_deref(), policy, now_val);
+        let initial = Probe {
+            local,
+            reference,
+            retained,
+        };
+        observer.observe(metrics, &initial, now_val);
         let (tx, rx) = watch::channel(initial);
-        (Self { tx, observer }, rx)
+        (Self { tx, gate, observer }, rx)
     }
 
-    fn publish(
+    fn publish_local(
         &mut self,
         metrics: &ServerMetrics,
-        probe: Probe,
+        local: Arc<LocalProbe>,
         now: impl FnOnce() -> Option<u64>,
     ) {
-        self.observer.observe(metrics, &probe, now);
+        let policy = self.observer.policy;
+        let reference = self.tx.borrow().reference.clone();
+        let now_val = policy.strict.and_then(|_| now());
+        let retained = self
+            .gate
+            .on_local_poll(&local, reference.as_deref(), policy, now_val);
+        let probe = Probe {
+            local,
+            reference,
+            retained,
+        };
+        self.observer.observe(metrics, &probe, now_val);
+        if let Some(retained) = probe.retained {
+            self.observer.log_retained_error(&probe.local, retained);
+        }
         // `CoreState` holds a receiver and the poller task holds `Arc<CoreState>`.
+        self.tx.send_replace(probe);
+    }
+
+    fn publish_reference(
+        &mut self,
+        metrics: &ServerMetrics,
+        reference: Arc<ReferenceProbe>,
+        now: impl FnOnce() -> Option<u64>,
+    ) {
+        let policy = self.observer.policy;
+        let local = Arc::clone(&self.tx.borrow().local);
+        let now_val = policy.strict.and_then(|_| now());
+        let retained = self
+            .gate
+            .on_reference_poll(&local, &reference, policy, now_val);
+        let probe = Probe {
+            local,
+            reference: Some(reference),
+            retained,
+        };
+        self.observer.observe(metrics, &probe, now_val);
         self.tx.send_replace(probe);
     }
 }
@@ -205,11 +269,7 @@ pub(crate) async fn warm(
         probe_local(client, el, cl, timeout),
         OptionFuture::from(ref_fut),
     );
-    let initial = Probe {
-        local,
-        reference: ref_probe,
-    };
-    let (publisher, rx) = Publisher::new(policy, initial, metrics, now_unix);
+    let (publisher, rx) = Publisher::new(policy, local, ref_probe, metrics, now_unix);
     (
         HealthSource::Polled { rx, policy },
         Some(HealthPoller {
@@ -265,17 +325,12 @@ impl HealthPoller {
         };
         let mut updates = std::pin::pin!(stream::select(local, references));
         while let Some(update) = updates.next().await {
-            let probe = match update {
-                Either::Left(local) => Probe {
-                    local,
-                    reference: publisher.tx.borrow().reference.clone(),
-                },
-                Either::Right(reference) => Probe {
-                    local: Arc::clone(&publisher.tx.borrow().local),
-                    reference: Some(reference),
-                },
-            };
-            publisher.publish(&state.metrics, probe, now_unix);
+            match update {
+                Either::Left(local) => publisher.publish_local(&state.metrics, local, now_unix),
+                Either::Right(reference) => {
+                    publisher.publish_reference(&state.metrics, reference, now_unix);
+                }
+            }
         }
     }
 }
@@ -308,14 +363,35 @@ async fn probe_local(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
     use crate::health::el::{ElBatchResult, ElBlockResult, ElSyncingResult};
+    use crate::health::fetch::HealthError;
+    use crate::health::reference::{ReferenceSample, ReferenceState};
 
     const DEFAULT_POLICY: HealthPolicy = HealthPolicy {
         el_max_reference_lag: 1,
+        readyz_error_threshold: NonZeroU32::MIN,
         strict: None,
         slot_clock: None,
     };
+
+    struct LogSink(Arc<std::sync::Mutex<String>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn el_only_probe_metrics_omit_cl_reference_and_unsupported_peer_gauges() {
@@ -332,6 +408,7 @@ mod tests {
                 cl: None,
             }),
             reference: None,
+            retained: None,
         };
         let metrics = ServerMetrics::disabled();
         let mut observer = PollObserver::new(DEFAULT_POLICY);
@@ -347,10 +424,11 @@ mod tests {
         // A transient outage before/around `-32601` must never register or pin `ElPeers` at 0.
         let outage = Probe {
             local: Arc::new(LocalProbe {
-                el: Err(crate::health::fetch::HealthError::Timeout),
+                el: Err(HealthError::Timeout),
                 cl: None,
             }),
             reference: None,
+            retained: None,
         };
         record(&outage);
         record(&probe);
@@ -376,6 +454,7 @@ mod tests {
                 cl: None,
             }),
             reference: None,
+            retained: None,
         };
         record(&with_peers);
         assert!(
@@ -394,22 +473,10 @@ mod tests {
     #[test]
     fn readiness_is_logged_once_per_transition_and_a_healthy_start_is_quiet() {
         let log = Arc::new(std::sync::Mutex::new(String::new()));
-        struct Sink(Arc<std::sync::Mutex<String>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(buf));
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let sink = Arc::clone(&log);
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || Sink(Arc::clone(&sink)))
+            .with_ansi(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
             .finish();
         let logged = || {
             let text = log.lock().unwrap();
@@ -418,8 +485,8 @@ mod tests {
                 text.matches("readiness recovered").count(),
             )
         };
-        let probe_at = |syncing, timestamp| Probe {
-            local: Arc::new(LocalProbe {
+        let local_at = |syncing, timestamp| {
+            Arc::new(LocalProbe {
                 el: Ok(ElBatchResult {
                     syncing: Ok(syncing),
                     peers: Ok(None),
@@ -429,10 +496,9 @@ mod tests {
                     }),
                 }),
                 cl: None,
-            }),
-            reference: None,
+            })
         };
-        let probe = |syncing| probe_at(syncing, 1_700_000_000);
+        let local = |syncing| local_at(syncing, 1_700_000_000);
         let no_clock =
             || -> Option<u64> { panic!("non-strict observation must not read the clock") };
         let strict_policy = HealthPolicy {
@@ -448,21 +514,23 @@ mod tests {
             tracing::callsite::rebuild_interest_cache();
             let (mut healthy_start, _rx) = Publisher::new(
                 DEFAULT_POLICY,
-                probe(ElSyncingResult::Synced),
+                local(ElSyncingResult::Synced),
+                None,
                 &metrics,
                 no_clock,
             );
             assert_eq!(logged(), (0, 0), "a healthy first poll stays quiet");
-            healthy_start.publish(&metrics, probe(ElSyncingResult::SyncingBool), no_clock);
-            healthy_start.publish(&metrics, probe(ElSyncingResult::SyncingBool), no_clock);
+            healthy_start.publish_local(&metrics, local(ElSyncingResult::SyncingBool), no_clock);
+            healthy_start.publish_local(&metrics, local(ElSyncingResult::SyncingBool), no_clock);
             assert_eq!(logged(), (1, 0), "one warning per degradation");
-            healthy_start.publish(&metrics, probe(ElSyncingResult::Synced), no_clock);
-            healthy_start.publish(&metrics, probe(ElSyncingResult::Synced), no_clock);
+            healthy_start.publish_local(&metrics, local(ElSyncingResult::Synced), no_clock);
+            healthy_start.publish_local(&metrics, local(ElSyncingResult::Synced), no_clock);
             assert_eq!(logged(), (1, 1), "one notice per recovery");
 
             let (_degraded_start, _rx2) = Publisher::new(
                 DEFAULT_POLICY,
-                probe(ElSyncingResult::SyncingBool),
+                local(ElSyncingResult::SyncingBool),
+                None,
                 &metrics,
                 no_clock,
             );
@@ -476,7 +544,8 @@ mod tests {
             const TS: u64 = 1_700_000_000;
             let (mut strict, _rx3) = Publisher::new(
                 strict_policy,
-                probe_at(ElSyncingResult::Synced, TS),
+                local_at(ElSyncingResult::Synced, TS),
+                None,
                 &metrics,
                 || Some(TS + 60),
             );
@@ -485,17 +554,279 @@ mod tests {
                 (2, 1),
                 "strict fresh boundary (age == 60) stays quiet"
             );
-            strict.publish(&metrics, probe_at(ElSyncingResult::Synced, TS), || {
+            strict.publish_local(&metrics, local_at(ElSyncingResult::Synced, TS), || {
                 Some(TS + 61)
             });
-            strict.publish(&metrics, probe_at(ElSyncingResult::Synced, TS), || {
+            strict.publish_local(&metrics, local_at(ElSyncingResult::Synced, TS), || {
                 Some(TS + 62)
             });
             assert_eq!(logged(), (3, 1), "strict stale transition logs once");
-            strict.publish(&metrics, probe_at(ElSyncingResult::Synced, TS + 5), || {
+            strict.publish_local(&metrics, local_at(ElSyncingResult::Synced, TS + 5), || {
                 Some(TS + 65)
             });
             assert_eq!(logged(), (3, 2), "strict freshness recovery logs once");
+        });
+    }
+
+    #[test]
+    fn transient_error_retention_logs_warning_keeps_gauge_and_ignores_reference_ticks() {
+        let log = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
+            .finish();
+        let counts = || {
+            let text = log.lock().unwrap();
+            (
+                text.matches("transient health probe error (readiness retained)")
+                    .count(),
+                text.matches("not ready").count(),
+                text.matches("readiness recovered").count(),
+            )
+        };
+        let policy = HealthPolicy {
+            readyz_error_threshold: NonZeroU32::new(2).unwrap(),
+            ..DEFAULT_POLICY
+        };
+        let synced = |number| {
+            Arc::new(LocalProbe {
+                el: Ok(ElBatchResult {
+                    syncing: Ok(ElSyncingResult::Synced),
+                    peers: Ok(Some(6)),
+                    block: Ok(ElBlockResult {
+                        number,
+                        timestamp: 1_700_000_000,
+                    }),
+                }),
+                cl: None,
+            })
+        };
+        let rpc_err = || {
+            Arc::new(LocalProbe {
+                el: Ok(ElBatchResult {
+                    syncing: Ok(ElSyncingResult::Synced),
+                    peers: Ok(Some(6)),
+                    block: Err(HealthError::Rpc("tx not found".into())),
+                }),
+                cl: None,
+            })
+        };
+        let ref_ok = || {
+            Arc::new(ReferenceProbe {
+                state: ReferenceState::Active(ReferenceSample {
+                    block_number: 50,
+                    block_lag: 0,
+                }),
+                errors: Vec::new(),
+            })
+        };
+        let no_clock =
+            || -> Option<u64> { panic!("non-strict observation must not read the clock") };
+        let metrics = ServerMetrics::disabled();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let (mut pub_, rx) =
+                Publisher::new(policy, synced(50), Some(ref_ok()), &metrics, no_clock);
+            assert_eq!(counts(), (0, 0, 0));
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("ethonyx_upstream_health_status{layer=\"el\"} 1")
+            );
+
+            // 1st transient EL RPC error logs a transient warning, keeps gauge at 1, and retains readiness.
+            pub_.publish_local(&metrics, rpc_err(), no_clock);
+            assert_eq!(counts(), (1, 0, 0));
+            assert!(rx.borrow().retained.is_some());
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("ethonyx_upstream_health_status{layer=\"el\"} 1")
+            );
+            {
+                let text = log.lock().unwrap();
+                assert!(
+                    text.contains("1/2"),
+                    "expected failure ratio in log: {text}"
+                );
+                assert!(
+                    text.contains("eth_getBlockByNumber: rpc error: tx not found"),
+                    "expected raw EL error in log: {text}"
+                );
+            }
+
+            // Reference ticks must neither advance streak nor re-emit the transient warning.
+            pub_.publish_reference(&metrics, ref_ok(), no_clock);
+            assert_eq!(counts(), (1, 0, 0));
+            assert_eq!(rx.borrow().retained.unwrap().streak.get(), 1);
+
+            // Immediate recovery stays quiet (no spurious `readiness recovered`).
+            pub_.publish_local(&metrics, synced(51), no_clock);
+            assert_eq!(counts(), (1, 0, 0));
+            assert!(rx.borrow().retained.is_none());
+
+            // Two consecutive errors degrade to `not ready` on the 2nd poll and drop gauge to 0.
+            pub_.publish_local(&metrics, rpc_err(), no_clock);
+            assert_eq!(counts(), (2, 0, 0));
+            pub_.publish_local(&metrics, rpc_err(), no_clock);
+            assert_eq!(counts(), (2, 1, 0));
+            assert!(rx.borrow().retained.is_none());
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("ethonyx_upstream_health_status{layer=\"el\"} 0")
+            );
+
+            // Recovery after true degradation logs `readiness recovered` once and restores gauge to 1.
+            pub_.publish_local(&metrics, synced(52), no_clock);
+            assert_eq!(counts(), (2, 1, 1));
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("ethonyx_upstream_health_status{layer=\"el\"} 1")
+            );
+
+            // Reference lag arriving during active retention disarms, logs `not ready`, and drops EL gauge.
+            pub_.publish_local(&metrics, rpc_err(), no_clock);
+            assert_eq!(counts(), (3, 1, 1));
+            assert!(rx.borrow().retained.is_some());
+            let ref_lag = Arc::new(ReferenceProbe {
+                state: ReferenceState::Active(ReferenceSample {
+                    block_number: 60,
+                    block_lag: 5,
+                }),
+                errors: Vec::new(),
+            });
+            pub_.publish_reference(&metrics, ref_lag, no_clock);
+            assert_eq!(counts(), (3, 2, 1));
+            assert!(rx.borrow().retained.is_none());
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("ethonyx_upstream_health_status{layer=\"el\"} 0")
+            );
+        });
+    }
+
+    #[test]
+    fn cl_transient_error_retention_logs_cl_error_and_preserves_cl_gauges() {
+        use crate::health::cl::ClStatus;
+
+        let log = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
+            .finish();
+        let policy = HealthPolicy {
+            readyz_error_threshold: NonZeroU32::new(2).unwrap(),
+            ..DEFAULT_POLICY
+        };
+        let dual = |cl_status: Result<ClStatus, HealthError>| {
+            Arc::new(LocalProbe {
+                el: Ok(ElBatchResult {
+                    syncing: Ok(ElSyncingResult::Synced),
+                    peers: Ok(Some(6)),
+                    block: Ok(ElBlockResult {
+                        number: 50,
+                        timestamp: 1_700_000_000,
+                    }),
+                }),
+                cl: Some(ClProbe {
+                    status: cl_status,
+                    peers: Ok(40),
+                }),
+            })
+        };
+        let cl_ok = ClStatus {
+            head_slot: 100,
+            sync_distance: 1,
+            is_syncing: false,
+            is_optimistic: false,
+            el_offline: false,
+        };
+        let no_clock =
+            || -> Option<u64> { panic!("non-strict observation must not read the clock") };
+        let metrics = ServerMetrics::disabled();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let (mut pub_, rx) = Publisher::new(policy, dual(Ok(cl_ok)), None, &metrics, no_clock);
+            pub_.publish_local(&metrics, dual(Err(HealthError::Timeout)), no_clock);
+            assert!(rx.borrow().retained.is_some());
+            let prom = metrics.render_prometheus();
+            assert!(prom.contains("ethonyx_upstream_health_status{layer=\"cl\"} 1"));
+            assert!(prom.contains("ethonyx_upstream_sync_distance{layer=\"cl\"} 1"));
+            {
+                let text = log.lock().unwrap();
+                assert!(
+                    text.contains("transient health probe error (readiness retained)"),
+                    "got: {text}"
+                );
+                assert!(
+                    text.contains("cl_error="),
+                    "expected cl_error field: {text}"
+                );
+                assert!(text.contains("node/syncing: timeout"), "got: {text}");
+                assert!(
+                    !text.contains("el_error="),
+                    "healthy EL must not emit el_error: {text}"
+                );
+            }
+
+            // 2nd consecutive CL error drops CL health gauge to 0 and sync distance to 0.
+            pub_.publish_local(&metrics, dual(Err(HealthError::Timeout)), no_clock);
+            assert!(rx.borrow().retained.is_none());
+            let prom = metrics.render_prometheus();
+            assert!(prom.contains("ethonyx_upstream_health_status{layer=\"cl\"} 0"));
+            assert!(prom.contains("ethonyx_upstream_sync_distance{layer=\"cl\"} 0"));
+
+            // Simultaneous EL+CL error after recovery emits both `el_error` and `cl_error` at WARN.
+            pub_.publish_local(&metrics, dual(Ok(cl_ok)), no_clock);
+            log.lock().unwrap().clear();
+            let both_err = Arc::new(LocalProbe {
+                el: Err(HealthError::Timeout),
+                cl: Some(ClProbe {
+                    status: Err(HealthError::Timeout),
+                    peers: Err(HealthError::Timeout),
+                }),
+            });
+            pub_.publish_local(&metrics, both_err, no_clock);
+            {
+                let text = log.lock().unwrap();
+                assert!(text.contains("WARN"), "expected WARN level: {text}");
+                assert!(
+                    text.contains("el_error=eth_syncing: timeout"),
+                    "expected el_error: {text}"
+                );
+                assert!(
+                    text.contains("cl_error=node/syncing: timeout"),
+                    "expected cl_error: {text}"
+                );
+            }
+
+            // Cold-start failure with `threshold = 2` logs `not ready` once and never logs retained.
+            log.lock().unwrap().clear();
+            let (_cold, cold_rx) = Publisher::new(
+                policy,
+                dual(Err(HealthError::Timeout)),
+                None,
+                &metrics,
+                no_clock,
+            );
+            assert!(cold_rx.borrow().retained.is_none());
+            {
+                let text = log.lock().unwrap();
+                assert_eq!(text.matches("not ready").count(), 1, "got: {text}");
+                assert_eq!(
+                    text.matches("transient health probe error (readiness retained)")
+                        .count(),
+                    0,
+                    "cold start must not log retained warning: {text}"
+                );
+            }
         });
     }
 }

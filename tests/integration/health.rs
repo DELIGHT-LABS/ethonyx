@@ -2557,3 +2557,329 @@ fn empty_ethonyx_listen_env_var_is_rejected_even_with_admin_listen() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on_consecutive_errors()
+ {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use tokio::sync::Semaphore;
+
+    const HEALTHY_100: u8 = 0;
+    const BLOCK_ERR: u8 = 1;
+    const HEALTHY_101: u8 = 2;
+    const SYNCING_TRUE: u8 = 3;
+
+    let mode = Arc::new(AtomicU8::new(HEALTHY_100));
+    // Initial warm-up poll gets 1 permit; every subsequent poll is stepped deterministically.
+    let poll_gate = Arc::new(Semaphore::new(1));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let el_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let mode_srv = Arc::clone(&mode);
+    let gate_srv = Arc::clone(&poll_gate);
+    let _el_task = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode = Arc::clone(&mode_srv);
+            let gate = Arc::clone(&gate_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let mode = Arc::clone(&mode);
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        let Ok(collected) = req.into_body().collect().await else {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        };
+                        let body = collected.to_bytes();
+                        let Ok(permit) = gate.acquire().await else {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        };
+                        permit.forget();
+                        let current = mode.load(Ordering::Acquire);
+                        let calls: Vec<Value> = serde_json::from_slice(&body).unwrap();
+                        let replies: Vec<Value> = calls
+                            .into_iter()
+                            .map(|call| {
+                                let id = call["id"].clone();
+                                match call["method"].as_str().unwrap_or("") {
+                                    "eth_syncing" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": current == SYNCING_TRUE
+                                    }),
+                                    "net_peerCount" => {
+                                        json!({"jsonrpc": "2.0", "id": id, "result": 6})
+                                    }
+                                    "eth_getBlockByNumber" if current == BLOCK_ERR => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": "ethereum tx not found"
+                                        }
+                                    }),
+                                    "eth_getBlockByNumber" => {
+                                        let num = if current == HEALTHY_101 {
+                                            "0x65"
+                                        } else {
+                                            "0x64"
+                                        };
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "number": num,
+                                                "timestamp": "0x67000000"
+                                            }
+                                        })
+                                    }
+                                    _ => json!({"jsonrpc": "2.0", "id": id, "result": null}),
+                                }
+                            })
+                            .collect();
+                        let bytes = Bytes::from(serde_json::to_vec(&replies).unwrap());
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(bytes))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    }));
+
+    let mut cfg = Config::try_parse_from([
+        "ethonyx",
+        "--admin-listen",
+        "127.0.0.1:0",
+        "--el-http-url",
+        &el_url,
+        "--readyz-error-threshold",
+        "2",
+        "--health-timeout",
+        "30",
+        "--shutdown-grace",
+        "0",
+    ])
+    .expect("clap parse");
+    cfg.health_poll_interval = Duration::from_millis(10);
+
+    let bound = Prepared::new(cfg)
+        .await
+        .expect("prepare")
+        .bind()
+        .await
+        .expect("bind");
+    let admin_port = bound.admin_addr().unwrap().port();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(bound.serve(async move {
+        let _ = stop_rx.await;
+    }));
+
+    let c = client();
+    let admin_url = |path: &str| format!("http://127.0.0.1:{admin_port}{path}");
+    let get_json = |path: &str| {
+        let c = c.clone();
+        let url = admin_url(path);
+        async move {
+            let (st, raw) = get(&c, &url).await;
+            let val: Value = serde_json::from_slice(&raw).unwrap();
+            (st, val)
+        }
+    };
+
+    // 1. Initial warm-up is healthy.
+    let (st, ready) = get_json("/readyz").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["el_syncing"]["detail"], "synced (block 100)");
+
+    // 2. Single transient `eth_getBlockByNumber` error: `/healthz` exposes raw error immediately,
+    //    while `/readyz` stays 200 (retained) and health gauge remains 1.
+    mode.store(BLOCK_ERR, Ordering::Release);
+    poll_gate.add_permits(1);
+    wait_for(|| async {
+        let (st, h) = get_json("/healthz").await;
+        if st == StatusCode::OK
+            && h["el"].get("block_number").is_none()
+            && h["el"]["errors"].as_array().is_some_and(|errs| {
+                errs.iter().any(|e| {
+                    e.as_str()
+                        .is_some_and(|s| s.contains("eth_getBlockByNumber"))
+                })
+            })
+        {
+            Ok(())
+        } else {
+            Err(format!("waiting for raw el.errors in /healthz: {st} {h}"))
+        }
+    })
+    .await;
+
+    let (st, ready) = get_json("/readyz").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["el_syncing"]["ok"], true);
+    assert_eq!(
+        ready["el_syncing"]["detail"],
+        "synced (block 100; retained, error 1/2)"
+    );
+    let (_, metrics_raw) = get(&c, &admin_url("/metrics")).await;
+    assert_eq!(
+        prom_metric_sum(
+            std::str::from_utf8(&metrics_raw).unwrap(),
+            "ethonyx_upstream_health_status",
+            &["layer=\"el\""]
+        ),
+        1.0
+    );
+
+    // 3. Recovery clears retention and errors without ever having dropped `/readyz`.
+    mode.store(HEALTHY_101, Ordering::Release);
+    poll_gate.add_permits(1);
+    wait_for(|| async {
+        let (st, r) = get_json("/readyz").await;
+        if st == StatusCode::OK && r["el_syncing"]["detail"] == "synced (block 101)" {
+            Ok(())
+        } else {
+            Err(format!("waiting for block 101 recovery: {st} {r}"))
+        }
+    })
+    .await;
+    let (_, health) = get_json("/healthz").await;
+    assert!(health["el"].get("errors").is_none());
+
+    // 4. Two consecutive errors degrade `/readyz` to 503 and drop the health gauge to 0.
+    mode.store(BLOCK_ERR, Ordering::Release);
+    poll_gate.add_permits(1);
+    wait_for(|| async {
+        let (st, r) = get_json("/readyz").await;
+        if st == StatusCode::OK
+            && r["el_syncing"]["detail"] == "synced (block 101; retained, error 1/2)"
+        {
+            Ok(())
+        } else {
+            Err(format!("waiting for retained 1/2 on block 101: {st} {r}"))
+        }
+    })
+    .await;
+
+    poll_gate.add_permits(1);
+    wait_for(|| async {
+        let (st, r) = get_json("/readyz").await;
+        if st == StatusCode::SERVICE_UNAVAILABLE && r["el_syncing"]["ok"] == false {
+            assert!(
+                r["el_syncing"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("eth_getBlockByNumber")
+            );
+            Ok(())
+        } else {
+            Err(format!(
+                "waiting for 503 on 2nd consecutive error: {st} {r}"
+            ))
+        }
+    })
+    .await;
+    let (_, metrics_raw) = get(&c, &admin_url("/metrics")).await;
+    let metrics_text = std::str::from_utf8(&metrics_raw).unwrap();
+    assert!(
+        metrics_text.contains("ethonyx_upstream_health_status{layer=\"el\"} 0"),
+        "expected explicit 0 gauge in /metrics:\n{metrics_text}"
+    );
+
+    // 5. Recover, then verify explicit `eth_syncing: true` fails `/readyz` immediately on 1 poll.
+    mode.store(HEALTHY_101, Ordering::Release);
+    poll_gate.add_permits(1);
+    wait_for(|| async {
+        let (st, _) = get_json("/readyz").await;
+        if st == StatusCode::OK {
+            Ok(())
+        } else {
+            Err(format!("waiting for recovery before syncing check: {st}"))
+        }
+    })
+    .await;
+
+    mode.store(SYNCING_TRUE, Ordering::Release);
+    poll_gate.add_permits(1);
+    wait_for(|| async {
+        let (st, r) = get_json("/readyz").await;
+        if st == StatusCode::SERVICE_UNAVAILABLE && r["el_syncing"]["detail"] == "syncing (true)" {
+            Ok(())
+        } else {
+            Err(format!("waiting for immediate 503 on syncing: {st} {r}"))
+        }
+    })
+    .await;
+
+    poll_gate.close();
+    let _ = stop_tx.send(());
+    serve_task.await.unwrap().unwrap();
+
+    // 6. Cold-start failure with `--readyz-error-threshold 2` still fails closed (`503`) immediately.
+    let cold_err_el = MockServer::start(jsonrpc_mock(|method| match method {
+        "eth_syncing" => RpcMockReply::Result(json!(false)),
+        "net_peerCount" => RpcMockReply::Result(json!("0x2")),
+        "eth_getBlockByNumber" => RpcMockReply::Error(-32000, "ethereum tx not found"),
+        _ => RpcMockReply::Result(Value::Null),
+    }))
+    .await;
+    let cold_cfg = Config::try_parse_from([
+        "ethonyx",
+        "--admin-listen",
+        "127.0.0.1:0",
+        "--el-http-url",
+        &cold_err_el.url,
+        "--readyz-error-threshold",
+        "2",
+        "--health-poll-interval",
+        "60",
+        "--shutdown-grace",
+        "0",
+    ])
+    .expect("clap parse");
+    let cold_bound = Prepared::new(cold_cfg).await.unwrap().bind().await.unwrap();
+    let cold_port = cold_bound.admin_addr().unwrap().port();
+    let (ctx, crx) = oneshot::channel::<()>();
+    let cold_task = tokio::spawn(cold_bound.serve(async move {
+        let _ = crx.await;
+    }));
+    let (cold_st, cold_raw) = get(&c, &format!("http://127.0.0.1:{cold_port}/readyz")).await;
+    assert_eq!(cold_st, StatusCode::SERVICE_UNAVAILABLE);
+    let cold_json: Value = serde_json::from_slice(&cold_raw).unwrap();
+    assert_eq!(cold_json["el_syncing"]["ok"], false);
+    assert!(
+        cold_json["el_syncing"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("eth_getBlockByNumber"),
+        "unexpected cold-start detail: {cold_json}"
+    );
+    assert_eq!(
+        cold_err_el.recorded.lock().unwrap().len(),
+        3,
+        "cold-start 503 must be served from the initial 3-call warm-up EL batch alone"
+    );
+    let _ = ctx.send(());
+    cold_task.await.unwrap().unwrap();
+}

@@ -59,6 +59,7 @@ won't drop every backend out of the load balancer at once.
 
 - **Reference block-lag gate (`--el-reference-url`)**: Compares local EL height against one or more peer Ethonyx/EL URLs or external JSON-RPC endpoints (which must support JSON-RPC batch requests for `eth_chainId` + `eth_blockNumber`) every `--el-reference-poll-interval` (default `3s`), returning `503` when lag exceeds `--el-max-reference-lag` (default `1` block, so `0–1` blocks pass and `≥ 2` blocks deroute). During a network-wide chain halt (even with a 1-block partial propagation split), nodes stay within `max_lag` and remain `200`. Any round that cannot produce a verified `(reference, causal local)` sample (all references fail, all `chain_id`s mismatch, or local `eth_chainId` / `eth_blockNumber` fails) counts as a missed round: the first missed round retains the last verdict, and two consecutive missed rounds fail open (`200`) so a reference outage never drains healthy nodes (monitor `/healthz` `reference.errors` and alert on `ethonyx_reference_health_status == 0`).
 - **Wall-clock freshness gate (`--readyz-strict`)**: Additionally gates on EL block age (`--el-max-block-age-secs`) and CL slot age (`--cl-max-slot-age-secs`) — choose it when serving strictly at-head data matters more than fleet availability during a chain halt.
+- **Transient probe-error threshold (`--readyz-error-threshold`)**: Defaults to `1` (`1..=10`; env `ETHONYX_READYZ_ERROR_THRESHOLD`). When set to `N > 1`, an already-ready node retains its last synced EL/CL snapshot across up to `N − 1` consecutive local polls that hit a transient probe error (RPC error, timeout, HTTP error, transport/decode error — e.g. Cosmos EVM async TX-indexer races on `eth_getBlockByNumber`), logging each transient error at `warn` and exposing it immediately in `/healthz` `errors` while keeping `/readyz` and `--mock-cl-node-health` (`/eth/v1/node/health`) `200` (with `retained, error k/N` in `/readyz` `detail`) and `ethonyx_upstream_health_status == 1`. Cold-start failures, explicit unhealthy states (`eth_syncing: true`, CL `is_syncing`/`is_optimistic`/`el_offline`), `--el-reference-url` lag, and `--readyz-strict` wall-clock age expiration (evaluated live against the retained block timestamp / `head_slot`, including prior armed snapshots that expire between polls) still fail `/readyz` immediately and disarm retention so a failing poll can never promote `503` back to `200`. Worst-case detection delay on a hung upstream is `N × (--health-poll-interval + --health-timeout)`.
 
 ### `/healthz` — state for monitoring
 
@@ -280,7 +281,7 @@ Structured JSON to stdout. Levels follow a sidecar-appropriate discipline:
 | Level   | What                                                                |
 |---------|---------------------------------------------------------------------|
 | `error` | genuine internal faults                                             |
-| `warn`  | readiness became **not-ready** (LB will deroute); upstream `502` proxy / WS dial errors; mid-stream upstream response body errors / idle timeouts; upstream `h2c → http/1.1` fallback; connection-limit saturation; persistent `accept()` failures |
+| `warn`  | readiness became **not-ready** (LB will deroute) or a transient probe error was absorbed under `--readyz-error-threshold > 1`; upstream `502` proxy / WS dial errors; mid-stream upstream response body errors / idle timeouts; upstream `h2c → http/1.1` fallback; connection-limit saturation; persistent `accept()` failures |
 | `info`  | lifecycle (start w/ version / listen / shutdown), readiness **recovered** |
 | `debug` | routine activity: each health poll, upstream `h2c` confirmation, client connection/body read and transient `accept()` errors, WS disconnects |
 | `trace` | fine-grained internal flow (request routing, connection accept / close) |
@@ -418,9 +419,10 @@ point `--el-reference-url` at your peer nodes (or external reference RPCs):
 | `--el-reference-poll-interval` | `3`     | Reference poll interval in seconds                    |
 | `--el-max-block-age-secs`      | `60`    | EL latest-block wall-clock age (with `--readyz-strict`) |
 | `--cl-max-slot-age-secs`       | `60`    | CL head-slot wall-clock age (with `--readyz-strict`)  |
+| `--readyz-error-threshold`     | `1`     | Consecutive local EL/CL probe errors (`1..=10`) before `/readyz` degrades to `503` |
 
 - **Peer-only vs. external reference URLs**: Listing peer Ethonyx/EL URLs (never the cluster's own frontend LB VIP) in a shared ConfigMap is safe even when a node's own URL is included (entries matching `--el-http-url` are stripped at startup, and pod-DNS self-entries evaluate to `lag == 0`), ensuring the highest peer stays `200 Ready` in Kubernetes `Service` pools (which do not fail open when 0 pods are ready). Mixing in an external commercial RPC can drain all local pods if the entire local cluster falls behind that external provider — pair external references with load-balancer panic-mode fail-open where appropriate.
-- **Sub-second block chains**: On chains with `< 1s` block times (e.g. Arbitrum `250ms`, Sei `400ms`), raise `--el-max-reference-lag` (e.g. `3–8`) so normal P2P propagation and asynchronous poll-window spread do not flap readiness.
+- **Sub-second block chains & Cosmos EVM**: On chains with `< 1s` block times (e.g. Arbitrum `250ms`, Sei `400ms`), raise `--el-max-reference-lag` (e.g. `3–8`) so normal P2P propagation and asynchronous poll-window spread do not flap readiness. On Cosmos EVM / Ethermint nodes whose asynchronous `EthTxIndexer` occasionally returns a single-poll `-32000` on `eth_getBlockByNumber("latest", false)` right after block commit, set `--readyz-error-threshold 2` to avoid 1-second `/readyz` `503` flapping while keeping every transient error visible in `warn` logs and `/healthz`.
 - **EL-only mode**: Omit `--cl-beacon-url` on non-Beacon chains; configure `--el-reference-url` or `--readyz-strict` if you want silent EL stalls to fail `/readyz`.
 - `--el-max-block-age-secs` and `--cl-max-slot-age-secs` remain inert without `--readyz-strict`; `/healthz` always reports the raw age regardless (omitted only if the system clock precedes the Unix epoch). Peer counts never gate readiness.
 
@@ -430,7 +432,7 @@ When running `ethonyx` against a fallback/secondary node or a commercial paid RP
 
 | Flag                                     | Default | Description                                                                 |
 |------------------------------------------|---------|-----------------------------------------------------------------------------|
-| `--trust-upstream`                       | `false` | Disable background health polling (0 RPC cost) and always report ready/200 (incompatible with `--readyz-strict` / `--el-reference-url`). |
+| `--trust-upstream`                       | `false` | Disable background health polling (0 RPC cost) and always report ready/200 (incompatible with `--readyz-strict` / `--readyz-error-threshold` / `--el-reference-url`). |
 | `--mock-cl-subscriptions`                | `false` | Intercept `prepare_beacon_proposer`, `beacon_committee_subscriptions`, and `sync_committee_subscriptions` with `200 OK` (requires `--cl-beacon-url`). |
 | `--mock-eth-syncing`                     | `false` | Statically mock `eth_syncing` JSON-RPC (HTTP & WebSocket) with `result: false`. |
 | `--mock-cl-node-health`                  | `false` | Intercept `GET/HEAD /eth/v1/node/health` locally (`200`/`206` or `?syncing_status`/`400`/`503`, or `200 OK` with `--trust-upstream`; requires `--cl-beacon-url`). |

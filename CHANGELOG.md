@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- next-header -->
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- Add `--readyz-error-threshold` (`ETHONYX_READYZ_ERROR_THRESHOLD`, default `1`, range `1..=10`, rejected with `--trust-upstream`) to require `N` consecutive local EL/CL probe errors before degrading an already-ready `/readyz` and `--mock-cl-node-health` from `200` to `503` (and `ethonyx_upstream_health_status` from `1` to `0`) while still logging every transient error at `warn` and exposing raw errors immediately in `/healthz`. Cold-start failures, explicit syncing/optimistic/`el_offline` verdicts, `--el-reference-url` lag, and live `--readyz-strict` age checks continue to fail `/readyz` immediately and disarm retention so a failing poll can never promote `503` back to `200`, and independent `--el-reference-url` poll ticks never advance the local error streak.
+
 ## [0.4.1] - 2026-12-01
 
 ### Fixed
