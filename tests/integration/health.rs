@@ -1253,6 +1253,42 @@ async fn el_only_mode_omits_cl_metrics_returns_404_on_cl_routes_and_tolerates_mi
 }
 
 #[tokio::test]
+async fn el_peer_count_accepts_cosmos_evm_integer_result() {
+    let el = MockServer::start(jsonrpc_mock(|method| {
+        RpcMockReply::Result(match method {
+            "net_peerCount" => json!(6),
+            "eth_syncing" => json!(false),
+            "eth_getBlockByNumber" => json!({"number": "0x2a", "timestamp": "0x67000000"}),
+            _ => json!("0x2a"),
+        })
+    }))
+    .await;
+
+    let proxy = EthonyxHandle::start(&["--el-http-url", &el.url]).await;
+    let c = client();
+
+    let (r_status, _) = get(&c, &proxy.url("/readyz")).await;
+    assert_eq!(r_status, StatusCode::OK);
+
+    let (h_status, h_body) = get(&c, &proxy.url("/healthz")).await;
+    assert_eq!(h_status, StatusCode::OK);
+    let h_json: Value = serde_json::from_slice(&h_body).unwrap();
+    assert_eq!(h_json["el"]["peers"], 6, "{h_json}");
+    assert!(h_json["el"].get("errors").is_none(), "{h_json}");
+
+    let (m_status, m_body) = get(&c, &proxy.url("/metrics")).await;
+    assert_eq!(m_status, StatusCode::OK);
+    let metrics_text = std::str::from_utf8(&m_body).unwrap();
+    assert_eq!(
+        prom_metric_sum(metrics_text, "ethonyx_upstream_peers", &["layer=\"el\""]),
+        6.0,
+        "{metrics_text}"
+    );
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
 async fn cl_optimistic_and_el_offline_gate_readyz_and_node_health_while_queries_pass() {
     use std::sync::atomic::{AtomicU8, Ordering};
 

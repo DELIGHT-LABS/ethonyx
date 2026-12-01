@@ -165,6 +165,12 @@ impl RpcResponse<'_> {
 #[serde(transparent)]
 struct HexQuantity(#[serde(deserialize_with = "hex_string")] u64);
 
+/// `net_peerCount` quantity: canonical Ethereum `0x`-prefixed hex string or
+/// non-negative JSON integer (returned by Ethermint / Cosmos EVM clients).
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct PeerCount(#[serde(deserialize_with = "hex_or_u64")] u64);
+
 /// Query all three EL JSON-RPC methods in a batch request, maintaining the transport verdict.
 pub(super) async fn el_batch_detect(el: ProbeTarget<'_>) -> Result<ElBatchResult, HealthError> {
     let body = el.post_json_adaptive(EL_BATCH_REQ).await?;
@@ -286,9 +292,7 @@ fn parse_el_batch(body: &[u8]) -> Result<ElBatchResult, HealthError> {
     let syncing = r_syncing.decode();
     let peers = match r_peers.error {
         Some(err) if is_method_not_found(err.get()) => Ok(None),
-        _ => r_peers
-            .decode::<HexQuantity>()
-            .map(|HexQuantity(n)| Some(n)),
+        _ => r_peers.decode::<PeerCount>().map(|PeerCount(n)| Some(n)),
     };
     let block = r_block
         .decode::<JsonObject<ElBlockResult>>()
@@ -313,6 +317,23 @@ fn hex_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, 
         }
     }
     deserializer.deserialize_str(Hex)
+}
+
+fn hex_or_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    struct HexOrU64;
+    impl serde::de::Visitor<'_> for HexOrU64 {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a 0x-prefixed hex quantity string or non-negative integer")
+        }
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u64, E> {
+            Ok(value)
+        }
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u64, E> {
+            hex_to_u64(value).ok_or_else(|| E::custom("invalid hex quantity"))
+        }
+    }
+    deserializer.deserialize_any(HexOrU64)
 }
 
 fn hex_to_u64(s: &str) -> Option<u64> {
@@ -637,5 +658,73 @@ mod tests {
             "error code echoed payload: {code_err}"
         );
         assert!(!is_method_not_found(&huge_code));
+    }
+
+    #[test]
+    fn el_peer_count_accepts_canonical_hex_and_non_negative_integers_and_rejects_malformed_values()
+    {
+        for (raw, expected) in [
+            (r#""0x0""#, 0u64),
+            (r#""0x6""#, 6),
+            (r#""0x40""#, 64),
+            (r#""0xffffffffffffffff""#, u64::MAX),
+            ("0", 0),
+            ("6", 6),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            let PeerCount(val) = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(val, expected, "{raw}");
+        }
+
+        // Batch parsing accepts bare integer `net_peerCount` (Cosmos EVM / Ethermint) while
+        // keeping `eth_getBlockByNumber` and `parse_el_quantity` strictly `0x`-hex strings.
+        let cosmos_batch = parse_el_batch(
+            br#"[{"id":1,"result":false},{"id":2,"result":6},{"id":3,"result":{"number":"0x64","timestamp":"0x65000000"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(cosmos_batch.syncing.unwrap(), ElSyncingResult::Synced);
+        assert_eq!(cosmos_batch.peers.unwrap(), Some(6));
+        assert_eq!(cosmos_batch.block.unwrap().number, 100);
+        assert!(matches!(
+            parse_el_quantity(br#"{"jsonrpc":"2.0","id":1,"result":6}"#),
+            Err(HealthError::Decode(_))
+        ));
+
+        for bad in [
+            "-1",
+            "6.0",
+            "6.5",
+            "1e2",
+            "18446744073709551616",
+            r#""6""#,
+            r#""0x""#,
+            r#""0x00""#,
+            r#""0x01""#,
+            r#""0X6""#,
+            r#""-1""#,
+            "true",
+            "false",
+            "null",
+            "[6]",
+            "{}",
+        ] {
+            assert!(serde_json::from_str::<PeerCount>(bad).is_err(), "{bad}");
+        }
+
+        // Oversized invalid string in `net_peerCount` must not echo the payload into errors.
+        let huge = "é".repeat(1024);
+        let huge_batch = format!(
+            r#"[{{"id":1,"result":false}},{{"id":2,"result":"{huge}"}},{{"id":3,"result":{{"number":"0x1","timestamp":"0x1"}}}}]"#
+        );
+        let parsed = parse_el_batch(huge_batch.as_bytes()).unwrap();
+        let HealthError::Decode(msg) = parsed.peers.unwrap_err() else {
+            panic!("expected Decode error");
+        };
+        assert!(
+            msg.len() <= 128,
+            "peer decode error bloated: len={}",
+            msg.len()
+        );
+        assert!(!msg.contains("ééé"), "peer decode echoed payload: {msg}");
     }
 }
