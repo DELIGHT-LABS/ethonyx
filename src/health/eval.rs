@@ -432,8 +432,11 @@ enum GateState {
     /// Cold start, last poll not ready, explicit unhealthy state, or threshold exhausted.
     Disarmed,
     /// Last overall snapshot was ready with these effective synced readings;
-    /// `streak` is `0` when fresh or `1..threshold` while retaining transient errors.
-    Armed { synced: LastSynced, streak: u32 },
+    /// `retained` is `None` when fresh or `Some` (`1 <= streak < threshold`) while retaining errors.
+    Armed {
+        synced: LastSynced,
+        retained: Option<RetainedLocal>,
+    },
 }
 
 /// Pure Sans-IO state machine tracking consecutive local probe `HealthError`s.
@@ -475,7 +478,10 @@ impl LocalErrorGate {
         // 1. Fresh synced local probe: reset error streak and arm retention only if overall ready.
         if let Some(synced) = fresh_synced(el_raw, cl_raw) {
             self.state = if evaluate_parts(policy, local, reference, None, || now).is_ready() {
-                GateState::Armed { synced, streak: 0 }
+                GateState::Armed {
+                    synced,
+                    retained: None,
+                }
             } else {
                 GateState::Disarmed
             };
@@ -493,13 +499,13 @@ impl LocalErrorGate {
         //    so a fresh sibling cannot pair with a retained layer to promote `503 -> 200`.
         let GateState::Armed {
             synced: prev,
-            streak,
+            retained: prev_retained,
         } = self.state
         else {
             return None;
         };
-        let next_streak = NonZeroU32::MIN.saturating_add(streak);
-        if next_streak.get() >= policy.readyz_error_threshold.get() || !prev.is_fresh(policy, now) {
+        let next_streak = prev_retained.map_or(NonZeroU32::MIN, |r| r.streak.saturating_add(1));
+        if next_streak >= policy.readyz_error_threshold || !prev.is_fresh(policy, now) {
             self.state = GateState::Disarmed;
             return None;
         }
@@ -528,7 +534,7 @@ impl LocalErrorGate {
                     _ => prev.cl,
                 },
             },
-            streak: next_streak.get(),
+            retained: Some(retained),
         };
         Some(retained)
     }
@@ -536,7 +542,6 @@ impl LocalErrorGate {
     pub(super) fn on_reference_poll(
         &mut self,
         local: &LocalProbe,
-        prev_retained: Option<RetainedLocal>,
         reference: &ReferenceProbe,
         policy: HealthPolicy,
         now: Option<u64>,
@@ -546,18 +551,24 @@ impl LocalErrorGate {
             return None;
         }
 
+        let prev_retained = match self.state {
+            GateState::Armed { retained, .. } => retained,
+            GateState::Disarmed => None,
+        };
         // Reference ticks never advance the local error streak.
         if !evaluate_parts(policy, local, Some(reference), prev_retained, || now).is_ready() {
             self.state = GateState::Disarmed;
             return None;
         }
         // If reference lag just recovered while local is already fresh synced, arm retention.
-        if prev_retained.is_none()
-            && matches!(self.state, GateState::Disarmed)
+        if matches!(self.state, GateState::Disarmed)
             && let Some(synced) =
                 fresh_synced(classify_el(&local.el), classify_cl(local.cl.as_ref()))
         {
-            self.state = GateState::Armed { synced, streak: 0 };
+            self.state = GateState::Armed {
+                synced,
+                retained: None,
+            };
         }
         prev_retained
     }
@@ -1225,7 +1236,9 @@ mod tests {
     fn local_error_gate_reference_ticks_preserve_streak_and_lag_disarms() {
         use super::super::reference::ReferenceState;
 
-        let policy = policy_with(2);
+        // Use `threshold = 3` so post-disarm checks prove `self.state` actually disarmed
+        // (rather than merely hitting `streak == threshold`).
+        let policy = policy_with(3);
         let mut gate = LocalErrorGate::new();
         let ref_probe = |block_lag| ReferenceProbe {
             state: ReferenceState::Active(ReferenceSample {
@@ -1250,20 +1263,26 @@ mod tests {
         assert_eq!(ret1.unwrap().streak.get(), 1);
 
         // Multiple healthy reference ticks must NOT advance local streak.
-        let ret_after_ref = gate.on_reference_poll(&err, ret1, &ref_ok, policy, None);
+        let ret_after_ref = gate.on_reference_poll(&err, &ref_ok, policy, None);
         assert_eq!(ret_after_ref.unwrap().streak.get(), 1);
-        let ret_after_ref2 = gate.on_reference_poll(&err, ret_after_ref, &ref_ok, policy, None);
+        let ret_after_ref2 = gate.on_reference_poll(&err, &ref_ok, policy, None);
         assert_eq!(ret_after_ref2.unwrap().streak.get(), 1);
 
         // Reference lag exceeding max disarms retention immediately.
-        let ret_lag = gate.on_reference_poll(&err, ret_after_ref2, &ref_lag, policy, None);
+        let ret_lag = gate.on_reference_poll(&err, &ref_lag, policy, None);
         assert!(ret_lag.is_none());
 
-        // Reference recovering while EL is still erroring must NOT flip back to ready.
-        let ret_recover_while_err = gate.on_reference_poll(&err, ret_lag, &ref_ok, policy, None);
+        // Reference recovering while EL is still erroring must NOT flip back to ready,
+        // and a subsequent failing local poll must remain disarmed (not `2/3`).
+        let ret_recover_while_err = gate.on_reference_poll(&err, &ref_ok, policy, None);
         assert!(ret_recover_while_err.is_none());
         assert!(
             !evaluate_parts(policy, &err, Some(&ref_ok), ret_recover_while_err, || None).is_ready()
+        );
+        assert!(
+            gate.on_local_poll(&err, Some(&ref_ok), policy, None)
+                .is_none(),
+            "reference lag disarm must prevent a subsequent failing local poll from retaining 2/3"
         );
 
         // Fresh synced local while reference lags -> reference recovers -> retention re-arms.
@@ -1271,12 +1290,22 @@ mod tests {
             gate.on_local_poll(&ok, Some(&ref_lag), policy, None)
                 .is_none()
         );
-        assert!(
-            gate.on_reference_poll(&ok, None, &ref_ok, policy, None)
-                .is_none()
-        );
+        assert!(gate.on_reference_poll(&ok, &ref_ok, policy, None).is_none());
         let ret_rearmed = gate.on_local_poll(&err, Some(&ref_ok), policy, None);
         assert_eq!(ret_rearmed.unwrap().streak.get(), 1);
+
+        // Partial EL batch (`eth_syncing` errors while `eth_getBlockByNumber` returns a newer block)
+        // retains the prior synced block (`100`) rather than adopting the unverified newer block.
+        let partial_sync_err = local_el(
+            Err(HealthError::Rpc("syncing failed".into())),
+            Ok(ElBlockResult {
+                number: 200,
+                timestamp: 2_000,
+            }),
+        );
+        let ret_partial = gate.on_local_poll(&partial_sync_err, Some(&ref_ok), policy, None);
+        assert_eq!(ret_partial.unwrap().el.unwrap().number, 100);
+        assert_eq!(ret_partial.unwrap().streak.get(), 2);
     }
 
     #[test]
@@ -1557,8 +1586,15 @@ mod tests {
             eval_disabled.cl_slot_fresh.unwrap().to_string(),
             "slot 10 (age check disabled)"
         );
+        let eval_no_clock = evaluate_parts(policy3, &cl_err, None, ret_slot, || None);
+        assert!(!eval_no_clock.is_ready());
+        assert_eq!(
+            eval_no_clock.cl_slot_fresh.unwrap().to_string(),
+            "system clock before unix epoch"
+        );
 
-        // 6. `ClockUnavailable` (`now == None`) and strict expiry on `on_reference_poll` disarm.
+        // 6. `ClockUnavailable` (`now == None`) and strict expiry on `on_reference_poll` disarm
+        //    (verified with follow-up failing local polls under `threshold = 3` so disarm is proved).
         let ref_ok = ReferenceProbe {
             state: ReferenceState::Active(ReferenceSample {
                 block_number: 101,
@@ -1568,8 +1604,14 @@ mod tests {
         };
         assert!(
             gate_slot
-                .on_reference_poll(&cl_err, ret_slot, &ref_ok, policy3, Some(SLOT10_TS + 61))
+                .on_reference_poll(&cl_err, &ref_ok, policy3, Some(SLOT10_TS + 61))
                 .is_none()
+        );
+        assert!(
+            gate_slot
+                .on_local_poll(&cl_err, Some(&ref_ok), policy3, Some(SLOT10_TS + 60))
+                .is_none(),
+            "strict expiry on reference tick must disarm gate"
         );
         // Re-arm then verify `now == None` disarms on both local and reference polls.
         gate_slot.on_local_poll(&both_fresh, Some(&ref_ok), policy3, Some(SLOT10_TS + 61));
@@ -1578,14 +1620,58 @@ mod tests {
                 .on_local_poll(&cl_err, Some(&ref_ok), policy3, None)
                 .is_none()
         );
+        assert!(
+            gate_slot
+                .on_local_poll(&cl_err, Some(&ref_ok), policy3, Some(SLOT10_TS + 62))
+                .is_none(),
+            "ClockUnavailable on local poll must disarm gate"
+        );
         gate_slot.on_local_poll(&both_fresh, Some(&ref_ok), policy3, Some(SLOT10_TS + 61));
         let armed_ret =
             gate_slot.on_local_poll(&cl_err, Some(&ref_ok), policy3, Some(SLOT10_TS + 62));
         assert!(armed_ret.is_some());
         assert!(
             gate_slot
-                .on_reference_poll(&cl_err, armed_ret, &ref_ok, policy3, None)
+                .on_reference_poll(&cl_err, &ref_ok, policy3, None)
                 .is_none()
+        );
+        assert!(
+            gate_slot
+                .on_local_poll(&cl_err, Some(&ref_ok), policy3, Some(SLOT10_TS + 62))
+                .is_none(),
+            "ClockUnavailable on reference tick must disarm gate"
+        );
+
+        // 7. Armed `prev` is still fresh, one layer hits `HealthError`, and the sibling returns
+        //    a fresh-format response whose timestamp/slot is already stale (> max_age):
+        //    post-candidate `evaluate_parts` check disarms and fails closed immediately.
+        let mut gate_sibling_stale = LocalErrorGate::new();
+        gate_sibling_stale.on_local_poll(&both_fresh, Some(&ref_ok), policy3, Some(SLOT10_TS + 61));
+        let stale_el_cl_err = local_dual(
+            batch(
+                Ok(ElSyncingResult::Synced),
+                Ok(ElBlockResult {
+                    number: 102,
+                    timestamp: SLOT10_TS, // age 62s > 60s at +62, even though prev EL (ts=+61) is fresh
+                }),
+            ),
+            Err(HealthError::Timeout),
+        );
+        assert!(
+            gate_sibling_stale
+                .on_local_poll(
+                    &stale_el_cl_err,
+                    Some(&ref_ok),
+                    policy3,
+                    Some(SLOT10_TS + 62)
+                )
+                .is_none()
+        );
+        assert!(
+            gate_sibling_stale
+                .on_local_poll(&cl_err, Some(&ref_ok), policy3, Some(SLOT10_TS + 62))
+                .is_none(),
+            "stale sibling must disarm gate"
         );
     }
 }

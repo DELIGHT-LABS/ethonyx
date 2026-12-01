@@ -65,7 +65,7 @@ impl PollObserver {
         }
     }
 
-    fn observe(&mut self, metrics: &ServerMetrics, probe: &Probe, now: Option<u64>) -> bool {
+    fn observe(&mut self, metrics: &ServerMetrics, probe: &Probe, now: Option<u64>) {
         let eval = evaluate_readiness_at(self.policy, probe, || now);
         let ready = eval.is_ready();
         let status = if ready { "ready" } else { "not_ready" };
@@ -87,14 +87,13 @@ impl PollObserver {
             }
             _ => {}
         }
-        ready
     }
 
     fn log_retained_error(&self, local: &LocalProbe, retained: RetainedLocal) {
         let el_error = retained.el.map(|_| eval_el_syncing(&local.el, None));
         let cl_error = retained
             .cl
-            .and_then(|_| local.cl.as_ref())
+            .and(local.cl.as_ref())
             .map(|cl| eval_cl_syncing(&cl.status, None));
         let failures = RetainedCount {
             streak: retained.streak,
@@ -208,8 +207,8 @@ impl Publisher {
             reference,
             retained,
         };
-        let ready = self.observer.observe(metrics, &probe, now_val);
-        if ready && let Some(retained) = probe.retained {
+        self.observer.observe(metrics, &probe, now_val);
+        if let Some(retained) = probe.retained {
             self.observer.log_retained_error(&probe.local, retained);
         }
         // `CoreState` holds a receiver and the poller task holds `Arc<CoreState>`.
@@ -223,14 +222,11 @@ impl Publisher {
         now: impl FnOnce() -> Option<u64>,
     ) {
         let policy = self.observer.policy;
-        let (local, prev_retained) = {
-            let current = self.tx.borrow();
-            (Arc::clone(&current.local), current.retained)
-        };
+        let local = Arc::clone(&self.tx.borrow().local);
         let now_val = policy.strict.and_then(|_| now());
-        let retained =
-            self.gate
-                .on_reference_poll(&local, prev_retained, &reference, policy, now_val);
+        let retained = self
+            .gate
+            .on_reference_poll(&local, &reference, policy, now_val);
         let probe = Probe {
             local,
             reference: Some(reference),
@@ -479,6 +475,7 @@ mod tests {
         let log = Arc::new(std::sync::Mutex::new(String::new()));
         let sink = Arc::clone(&log);
         let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
             .with_writer(move || LogSink(Arc::clone(&sink)))
             .finish();
         let logged = || {
@@ -576,6 +573,7 @@ mod tests {
         let log = Arc::new(std::sync::Mutex::new(String::new()));
         let sink = Arc::clone(&log);
         let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
             .with_writer(move || LogSink(Arc::clone(&sink)))
             .finish();
         let counts = || {
@@ -719,6 +717,7 @@ mod tests {
         let log = Arc::new(std::sync::Mutex::new(String::new()));
         let sink = Arc::clone(&log);
         let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
             .with_writer(move || LogSink(Arc::clone(&sink)))
             .finish();
         let policy = HealthPolicy {
@@ -783,6 +782,51 @@ mod tests {
             let prom = metrics.render_prometheus();
             assert!(prom.contains("ethonyx_upstream_health_status{layer=\"cl\"} 0"));
             assert!(prom.contains("ethonyx_upstream_sync_distance{layer=\"cl\"} 0"));
+
+            // Simultaneous EL+CL error after recovery emits both `el_error` and `cl_error` at WARN.
+            pub_.publish_local(&metrics, dual(Ok(cl_ok)), no_clock);
+            log.lock().unwrap().clear();
+            let both_err = Arc::new(LocalProbe {
+                el: Err(HealthError::Timeout),
+                cl: Some(ClProbe {
+                    status: Err(HealthError::Timeout),
+                    peers: Err(HealthError::Timeout),
+                }),
+            });
+            pub_.publish_local(&metrics, both_err, no_clock);
+            {
+                let text = log.lock().unwrap();
+                assert!(text.contains("WARN"), "expected WARN level: {text}");
+                assert!(
+                    text.contains("el_error=eth_syncing: timeout"),
+                    "expected el_error: {text}"
+                );
+                assert!(
+                    text.contains("cl_error=node/syncing: timeout"),
+                    "expected cl_error: {text}"
+                );
+            }
+
+            // Cold-start failure with `threshold = 2` logs `not ready` once and never logs retained.
+            log.lock().unwrap().clear();
+            let (_cold, cold_rx) = Publisher::new(
+                policy,
+                dual(Err(HealthError::Timeout)),
+                None,
+                &metrics,
+                no_clock,
+            );
+            assert!(cold_rx.borrow().retained.is_none());
+            {
+                let text = log.lock().unwrap();
+                assert_eq!(text.matches("not ready").count(), 1, "got: {text}");
+                assert_eq!(
+                    text.matches("transient health probe error (readiness retained)")
+                        .count(),
+                    0,
+                    "cold start must not log retained warning: {text}"
+                );
+            }
         });
     }
 }

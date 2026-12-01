@@ -2719,6 +2719,7 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
     wait_for(|| async {
         let (st, h) = get_json("/healthz").await;
         if st == StatusCode::OK
+            && h["el"].get("block_number").is_none()
             && h["el"]["errors"].as_array().is_some_and(|errs| {
                 errs.iter().any(|e| {
                     e.as_str()
@@ -2800,13 +2801,10 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
     })
     .await;
     let (_, metrics_raw) = get(&c, &admin_url("/metrics")).await;
-    assert_eq!(
-        prom_metric_sum(
-            std::str::from_utf8(&metrics_raw).unwrap(),
-            "ethonyx_upstream_health_status",
-            &["layer=\"el\""]
-        ),
-        0.0
+    let metrics_text = std::str::from_utf8(&metrics_raw).unwrap();
+    assert!(
+        metrics_text.contains("ethonyx_upstream_health_status{layer=\"el\"} 0"),
+        "expected explicit 0 gauge in /metrics:\n{metrics_text}"
     );
 
     // 5. Recover, then verify explicit `eth_syncing: true` fails `/readyz` immediately on 1 poll.
@@ -2854,6 +2852,8 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
         &cold_err_el.url,
         "--readyz-error-threshold",
         "2",
+        "--health-poll-interval",
+        "60",
         "--shutdown-grace",
         "0",
     ])
@@ -2868,6 +2868,18 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
     assert_eq!(cold_st, StatusCode::SERVICE_UNAVAILABLE);
     let cold_json: Value = serde_json::from_slice(&cold_raw).unwrap();
     assert_eq!(cold_json["el_syncing"]["ok"], false);
+    assert!(
+        cold_json["el_syncing"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("eth_getBlockByNumber"),
+        "unexpected cold-start detail: {cold_json}"
+    );
+    assert_eq!(
+        cold_err_el.recorded.lock().unwrap().len(),
+        1,
+        "cold-start 503 must be served from the initial warm-up poll alone"
+    );
     let _ = ctx.send(());
     cold_task.await.unwrap().unwrap();
 }
