@@ -2877,8 +2877,8 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
     );
     assert_eq!(
         cold_err_el.recorded.lock().unwrap().len(),
-        1,
-        "cold-start 503 must be served from the initial warm-up poll alone"
+        3,
+        "cold-start 503 must be served from the initial 3-call warm-up EL batch alone"
     );
     let _ = ctx.send(());
     cold_task.await.unwrap().unwrap();
