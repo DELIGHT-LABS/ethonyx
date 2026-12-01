@@ -16,7 +16,7 @@ use crate::upstream::{HttpUpstream, RedactedUrl, WsUpstream};
 const DEFAULT_CL_MAX_SLOT_AGE_SECS: u64 = 60;
 const DEFAULT_EL_MAX_REFERENCE_LAG: u64 = 1;
 const DEFAULT_EL_REFERENCE_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const DEFAULT_READYZ_ERROR_THRESHOLD: u32 = 1;
+const DEFAULT_READYZ_ERROR_THRESHOLD: NonZeroU32 = NonZeroU32::MIN;
 const MAX_READYZ_ERROR_THRESHOLD: u32 = 10;
 const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
@@ -174,8 +174,8 @@ pub struct Config {
     /// Consecutive local EL/CL probe errors required before `/readyz` (and
     /// `--mock-cl-node-health`) degrades from `200` to `503` (defaults to `1`,
     /// range `1..=10`). Only transient probe errors after the node is already
-    /// ready are retained; cold-start failures, explicit syncing/offline states,
-    /// reference lag, and `--readyz-strict` age checks still fail `/readyz`
+    /// ready are retained; cold-start failures, explicit syncing/optimistic/el_offline
+    /// states, reference lag, and `--readyz-strict` age checks still fail `/readyz`
     /// immediately, and `/healthz` always exposes raw errors.
     #[arg(long, env = "ETHONYX_READYZ_ERROR_THRESHOLD")]
     pub readyz_error_threshold: Option<u32>,
@@ -532,7 +532,7 @@ impl Config {
         self.parse_with_otel().map(|_| ())
     }
 
-    fn validate_scalars_and_durations(&self) -> Result<(), BoxError> {
+    fn validate_scalars_and_durations(&self) -> Result<NonZeroU32, BoxError> {
         if !matches!(
             self.log_level.as_str(),
             "trace" | "debug" | "info" | "warn" | "error"
@@ -552,17 +552,18 @@ impl Config {
             )
             .into());
         }
-        if let Some(threshold) = self.readyz_error_threshold {
-            if threshold == 0 {
-                return Err("readyz-error-threshold must be at least 1".into());
-            }
-            if threshold > MAX_READYZ_ERROR_THRESHOLD {
+        let readyz_error_threshold = match self.readyz_error_threshold {
+            None => DEFAULT_READYZ_ERROR_THRESHOLD,
+            Some(threshold) if threshold > MAX_READYZ_ERROR_THRESHOLD => {
                 return Err(format!(
                     "readyz-error-threshold must be at most {MAX_READYZ_ERROR_THRESHOLD}"
                 )
                 .into());
             }
-        }
+            Some(threshold) => {
+                NonZeroU32::new(threshold).ok_or("readyz-error-threshold must be at least 1")?
+            }
+        };
         for (name, dur, allow_zero) in [
             (
                 "health-poll-interval",
@@ -590,7 +591,7 @@ impl Config {
                 }
             }
         }
-        Ok(())
+        Ok(readyz_error_threshold)
     }
 
     fn validate_flag_combinations(&self, listen: &ListenPlan) -> Result<(), BoxError> {
@@ -739,6 +740,7 @@ impl Config {
         &self,
         el_http: &HttpUpstream,
         has_cl: bool,
+        readyz_error_threshold: NonZeroU32,
     ) -> Result<HealthMode, BoxError> {
         if self.trust_upstream {
             return Ok(HealthMode::Trusted);
@@ -749,11 +751,6 @@ impl Config {
             None
         };
         let reference = self.parse_reference_upstreams(el_http)?;
-        let readyz_error_threshold = NonZeroU32::new(
-            self.readyz_error_threshold
-                .unwrap_or(DEFAULT_READYZ_ERROR_THRESHOLD),
-        )
-        .ok_or("readyz-error-threshold must be at least 1")?;
         let policy = HealthPolicy {
             el_max_reference_lag: self
                 .el_max_reference_lag
@@ -778,12 +775,12 @@ impl Config {
     pub(crate) fn parse_with_otel(
         &self,
     ) -> Result<(ParsedConfig, Option<crate::otel::OtelEndpoints>), BoxError> {
-        self.validate_scalars_and_durations()?;
+        let readyz_error_threshold = self.validate_scalars_and_durations()?;
         let listen = ListenPlan::parse(&self.listen, self.admin_listen.as_deref())?;
         self.validate_flag_combinations(&listen)?;
         let el_http = HttpUpstream::parse("--el-http-url", &self.el_http_url)?;
         let cl = self.parse_cl_probe()?;
-        let health = self.parse_health_mode(&el_http, cl.is_some())?;
+        let health = self.parse_health_mode(&el_http, cl.is_some(), readyz_error_threshold)?;
         let otel_endpoint = crate::otel::parse_config_endpoint(self.otel_endpoint.as_deref())?;
         let otel_enabled = otel_endpoint.is_some();
         let mode = match listen {
@@ -1682,6 +1679,18 @@ mod tests {
 
     #[test]
     fn readyz_error_threshold_validation() {
+        use clap::CommandFactory;
+
+        let cmd = Config::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_long() == Some("readyz-error-threshold"))
+            .expect("--readyz-error-threshold arg");
+        assert_eq!(
+            arg.get_env().and_then(|s| s.to_str()),
+            Some("ETHONYX_READYZ_ERROR_THRESHOLD")
+        );
+
         let default_policy = parse(&[])
             .parse_validated()
             .unwrap()
@@ -1723,14 +1732,43 @@ mod tests {
             "got: {err_high}"
         );
 
-        let err_trusted = parse(&["--trust-upstream", "--readyz-error-threshold", "2"])
+        // Explicit default `1` and any `> 1` both conflict with `--trust-upstream`;
+        // out-of-range scalar errors still take precedence over flag combinations.
+        for val in ["1", "2"] {
+            let err_trusted = parse(&["--trust-upstream", "--readyz-error-threshold", val])
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_trusted
+                    .contains("--readyz-error-threshold cannot be combined with --trust-upstream"),
+                "val={val} got: {err_trusted}"
+            );
+        }
+        let err_high_trusted = parse(&["--trust-upstream", "--readyz-error-threshold", "11"])
             .validate()
             .unwrap_err()
             .to_string();
         assert!(
-            err_trusted
-                .contains("--readyz-error-threshold cannot be combined with --trust-upstream"),
-            "got: {err_trusted}"
+            err_high_trusted.contains("readyz-error-threshold must be at most 10"),
+            "got: {err_high_trusted}"
+        );
+
+        // Direct programmatic library mutation is validated identically.
+        let mut cfg = parse(&[]);
+        cfg.readyz_error_threshold = Some(0);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("readyz-error-threshold must be at least 1")
+        );
+        cfg.readyz_error_threshold = Some(11);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("readyz-error-threshold must be at most 10")
         );
     }
 

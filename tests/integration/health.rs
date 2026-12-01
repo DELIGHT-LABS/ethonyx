@@ -2589,7 +2589,15 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
                     let mode = Arc::clone(&mode);
                     let gate = Arc::clone(&gate);
                     async move {
-                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let Ok(collected) = req.into_body().collect().await else {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        };
+                        let body = collected.to_bytes();
                         let Ok(permit) = gate.acquire().await else {
                             return Ok::<_, Infallible>(
                                 Response::builder()
@@ -2667,7 +2675,7 @@ async fn readyz_error_threshold_retains_single_blip_exposes_healthz_and_fails_on
         "--readyz-error-threshold",
         "2",
         "--health-timeout",
-        "5",
+        "30",
         "--shutdown-grace",
         "0",
     ])

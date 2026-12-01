@@ -1021,4 +1021,79 @@ mod tests {
             assert_eq!(parse_syncing_status(Some(bad)), Err(()), "{bad}");
         }
     }
+
+    #[test]
+    fn retained_local_keeps_readyz_and_node_health_200_while_healthz_exposes_raw_errors() {
+        use std::num::NonZeroU32;
+
+        const NOW: u64 = 2_200;
+        let policy = crate::config::HealthPolicy {
+            el_max_reference_lag: 1,
+            readyz_error_threshold: NonZeroU32::new(2).unwrap(),
+            strict: Some(crate::config::StrictFreshness {
+                el_max_block_age_secs: 60,
+                cl_max_slot_age_secs: 60,
+            }),
+            slot_clock: None,
+        };
+        let retained_probe = Probe {
+            local: Arc::new(LocalProbe {
+                el: Ok(ElBatchResult {
+                    syncing: Ok(ElSyncingResult::Synced),
+                    peers: Ok(Some(6)),
+                    block: Err(HealthError::Rpc("tx not found".into())),
+                }),
+                cl: Some(ClProbe {
+                    status: Ok(synced_cl()),
+                    peers: Ok(40),
+                }),
+            }),
+            reference: None,
+            retained: Some(eval::RetainedLocal {
+                el: Some(ElBlockResult {
+                    number: 100,
+                    timestamp: NOW - 60,
+                }),
+                cl: None,
+                streak: NonZeroU32::MIN,
+            }),
+        };
+
+        // At age 60s: `/readyz` and `/eth/v1/node/health` both return 200 OK with retained detail.
+        let eval_fresh = evaluate_readiness_at(policy, &retained_probe, || Some(NOW));
+        assert!(eval_fresh.is_ready());
+        assert_eq!(
+            classify_node_health(eval_fresh, StatusCode::PARTIAL_CONTENT),
+            StatusCode::OK
+        );
+        let ready_json = serde_json::to_value(ReadyReport::from_eval(eval_fresh, true)).unwrap();
+        assert_eq!(ready_json["status"], "ready");
+        assert_eq!(
+            ready_json["el_syncing"]["detail"],
+            "synced (block 100; retained, error 1/2)"
+        );
+
+        // At age 61s: live `--readyz-strict` staleness flips `/readyz` and `/eth/v1/node/health` to 503.
+        let eval_stale = evaluate_readiness_at(policy, &retained_probe, || Some(NOW + 1));
+        assert!(!eval_stale.is_ready());
+        assert_eq!(
+            classify_node_health(eval_stale, StatusCode::PARTIAL_CONTENT),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // `/healthz` ignores `probe.retained` and surfaces the raw `eth_getBlockByNumber` error.
+        let snap = build_snapshot(
+            &retained_probe,
+            "http/1.1",
+            Some("http/1.1"),
+            None,
+            Some(NOW),
+        );
+        let health_json = serde_json::to_value(&snap).unwrap();
+        assert!(health_json["el"].get("block_number").is_none());
+        assert_eq!(
+            health_json["el"]["errors"][0],
+            "eth_getBlockByNumber: rpc error: tx not found"
+        );
+    }
 }
