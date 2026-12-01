@@ -1,12 +1,13 @@
 //! Pure synchronous upstream probe state and readiness/freshness evaluation.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::config::{HealthPolicy, SlotClock};
 
 use super::cl::ClStatus;
-use super::el::{ElBatchResult, ElSyncingResult};
+use super::el::{ElBatchResult, ElBlockResult, ElSyncingResult};
 use super::fetch::{HealthError, MethodError};
 use super::reference::{ReferenceProbe, ReferenceSample};
 
@@ -20,6 +21,29 @@ pub(super) struct LocalProbe {
     pub(super) cl: Option<ClProbe>,
 }
 
+/// Consecutive local probe error streak and configured `--readyz-error-threshold`
+/// (`1 <= streak < threshold`).
+#[derive(Clone, Copy)]
+pub(super) struct RetainedCount {
+    pub(super) streak: u32,
+    pub(super) threshold: NonZeroU32,
+}
+
+impl fmt::Display for RetainedCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.streak, self.threshold)
+    }
+}
+
+/// Prior synced EL/CL snapshot retained for `/readyz` while consecutive local
+/// probe `HealthError`s remain below `--readyz-error-threshold`.
+#[derive(Clone, Copy)]
+pub(super) struct RetainedLocal {
+    pub(super) el: Option<ElBlockResult>,
+    pub(super) cl: Option<ClStatus>,
+    pub(super) streak: u32,
+}
+
 /// Upstream probe results captured by background polling and shared with request
 /// handlers via a `watch` channel. `local` and `reference` live in separate `Arc`s
 /// so independent poll cadences swap their half with zero field-by-field cloning.
@@ -27,6 +51,7 @@ pub(super) struct LocalProbe {
 pub(crate) struct Probe {
     pub(super) local: Arc<LocalProbe>,
     pub(super) reference: Option<Arc<ReferenceProbe>>,
+    pub(super) retained: Option<RetainedLocal>,
 }
 
 impl Probe {
@@ -50,9 +75,15 @@ impl Probe {
 
 #[derive(Clone, Copy)]
 pub(super) enum ElSyncEval<'a> {
-    Synced { block: u64 },
+    Synced {
+        block: u64,
+        retained: Option<RetainedCount>,
+    },
     SyncingBool,
-    SyncingProgress { current_block: u64, distance: u64 },
+    SyncingProgress {
+        current_block: u64,
+        distance: u64,
+    },
     Err(MethodError<'a>),
 }
 
@@ -73,7 +104,14 @@ impl ElSyncEval<'_> {
 impl fmt::Display for ElSyncEval<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Synced { block } => write!(f, "synced (block {block})"),
+            Self::Synced {
+                block,
+                retained: None,
+            } => write!(f, "synced (block {block})"),
+            Self::Synced {
+                block,
+                retained: Some(count),
+            } => write!(f, "synced (block {block}; retained, error {count})"),
             Self::SyncingBool => f.write_str("syncing (true)"),
             Self::SyncingProgress {
                 current_block,
@@ -86,7 +124,10 @@ impl fmt::Display for ElSyncEval<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum ClSyncEval<'a> {
-    Synced(ClStatus),
+    Synced {
+        status: ClStatus,
+        retained: Option<RetainedCount>,
+    },
     Syncing(ClStatus),
     Optimistic(ClStatus),
     ElOffline(u64),
@@ -95,7 +136,7 @@ pub(super) enum ClSyncEval<'a> {
 
 impl ClSyncEval<'_> {
     pub(super) const fn is_ok(self) -> bool {
-        matches!(self, Self::Synced(_))
+        matches!(self, Self::Synced { .. })
     }
 
     pub(super) const fn is_syncing(self) -> bool {
@@ -110,10 +151,21 @@ impl ClSyncEval<'_> {
 impl fmt::Display for ClSyncEval<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Synced(s) => write!(
+            Self::Synced {
+                status,
+                retained: None,
+            } => write!(
                 f,
                 "synced (slot {}, distance {})",
-                s.head_slot, s.sync_distance
+                status.head_slot, status.sync_distance
+            ),
+            Self::Synced {
+                status,
+                retained: Some(count),
+            } => write!(
+                f,
+                "synced (slot {}, distance {}; retained, error {count})",
+                status.head_slot, status.sync_distance
             ),
             Self::Syncing(s) => write!(
                 f,
@@ -238,16 +290,37 @@ pub(super) fn evaluate_readiness_at<'a>(
     probe: &'a Probe,
     now: impl FnOnce() -> Option<u64>,
 ) -> ReadinessEval<'a> {
-    let local = &probe.local;
-    let el_sync = eval_el_syncing(&local.el);
-    let cl_sync = local.cl.as_ref().map(|cl| eval_cl_syncing(&cl.status));
-    let el_reference_lag = probe
-        .reference
-        .as_deref()
-        .map(|reference| ReferenceLagEval {
-            sample: reference.state.sample(),
-            max_lag: policy.el_max_reference_lag,
-        });
+    evaluate_parts(
+        policy,
+        &probe.local,
+        probe.reference.as_deref(),
+        probe.retained,
+        now,
+    )
+}
+
+fn evaluate_parts<'a>(
+    policy: HealthPolicy,
+    local: &'a LocalProbe,
+    reference: Option<&ReferenceProbe>,
+    retained: Option<RetainedLocal>,
+    now: impl FnOnce() -> Option<u64>,
+) -> ReadinessEval<'a> {
+    let retained_count = retained.map(|r| RetainedCount {
+        streak: r.streak,
+        threshold: policy.readyz_error_threshold,
+    });
+    let retained_el = retained.and_then(|r| r.el);
+    let retained_cl = retained.and_then(|r| r.cl);
+    let el_sync = eval_el_syncing(&local.el, retained_el.zip(retained_count));
+    let cl_sync = local
+        .cl
+        .as_ref()
+        .map(|cl| eval_cl_syncing(&cl.status, retained_cl.zip(retained_count)));
+    let el_reference_lag = reference.map(|reference| ReferenceLagEval {
+        sample: reference.state.sample(),
+        max_lag: policy.el_max_reference_lag,
+    });
 
     // `now` is only needed for strict freshness checks; the default path skips reading the clock.
     let (el_block_fresh, cl_slot_fresh) = match policy.strict {
@@ -256,12 +329,14 @@ pub(super) fn evaluate_readiness_at<'a>(
             (
                 Some(eval_el_block_fresh(
                     &local.el,
+                    retained_el,
                     strict.el_max_block_age_secs,
                     now,
                 )),
                 local.cl.as_ref().map(|cl| {
                     eval_cl_slot_fresh(
                         &cl.status,
+                        retained_cl,
                         policy.slot_clock,
                         strict.cl_max_slot_age_secs,
                         now,
@@ -281,6 +356,171 @@ pub(super) fn evaluate_readiness_at<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum LayerRaw<T> {
+    Synced(T),
+    Error,
+    Unhealthy,
+}
+
+fn classify_el(el: &Result<ElBatchResult, HealthError>) -> LayerRaw<ElBlockResult> {
+    let Ok(batch) = el else {
+        return LayerRaw::Error;
+    };
+    match &batch.syncing {
+        Err(_) => LayerRaw::Error,
+        Ok(ElSyncingResult::SyncingBool | ElSyncingResult::SyncingProgress { .. }) => {
+            LayerRaw::Unhealthy
+        }
+        Ok(ElSyncingResult::Synced) => match &batch.block {
+            Ok(block) => LayerRaw::Synced(*block),
+            Err(_) => LayerRaw::Error,
+        },
+    }
+}
+
+fn classify_cl(cl: Option<&ClProbe>) -> Option<LayerRaw<ClStatus>> {
+    cl.map(|cl| match &cl.status {
+        Err(_) => LayerRaw::Error,
+        Ok(s) if s.el_offline || s.is_syncing || s.is_optimistic => LayerRaw::Unhealthy,
+        Ok(s) => LayerRaw::Synced(*s),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct LastSynced {
+    el: ElBlockResult,
+    cl: Option<ClStatus>,
+}
+
+const fn fresh_synced(
+    el_raw: LayerRaw<ElBlockResult>,
+    cl_raw: Option<LayerRaw<ClStatus>>,
+) -> Option<LastSynced> {
+    let LayerRaw::Synced(el) = el_raw else {
+        return None;
+    };
+    let cl = match cl_raw {
+        None => None,
+        Some(LayerRaw::Synced(status)) => Some(status),
+        Some(LayerRaw::Error | LayerRaw::Unhealthy) => return None,
+    };
+    Some(LastSynced { el, cl })
+}
+
+/// Pure Sans-IO state machine tracking consecutive local probe `HealthError`s.
+///
+/// Invariants:
+/// - Cold start (`last_synced: None`) never retains; initial errors fail closed immediately.
+/// - Explicit unhealthy states (`syncing`, `optimistic`, `el_offline`), reference lag,
+///   and `--readyz-strict` staleness disarm retention immediately so a failing poll can
+///   never promote `not_ready (503)` back to `ready (200)`.
+/// - One combined streak counts consecutive local polls with any readiness-blocking
+///   `HealthError` (never incremented by reference poll ticks).
+pub(super) struct LocalErrorGate {
+    last_synced: Option<LastSynced>,
+    streak: u32,
+}
+
+impl LocalErrorGate {
+    pub(super) const fn new() -> Self {
+        Self {
+            last_synced: None,
+            streak: 0,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.last_synced = None;
+        self.streak = 0;
+    }
+
+    pub(super) fn on_local_poll(
+        &mut self,
+        local: &LocalProbe,
+        reference: Option<&ReferenceProbe>,
+        policy: HealthPolicy,
+        now: Option<u64>,
+    ) -> Option<RetainedLocal> {
+        let el_raw = classify_el(&local.el);
+        let cl_raw = classify_cl(local.cl.as_ref());
+
+        // 1. Fresh synced local probe: reset error streak and arm retention only if overall ready.
+        if let Some(synced) = fresh_synced(el_raw, cl_raw) {
+            self.streak = 0;
+            self.last_synced = evaluate_parts(policy, local, reference, None, || now)
+                .is_ready()
+                .then_some(synced);
+            return None;
+        }
+
+        // 2. Explicit unhealthy upstream verdict disarms immediately.
+        if matches!(el_raw, LayerRaw::Unhealthy) || matches!(cl_raw, Some(LayerRaw::Unhealthy)) {
+            self.disarm();
+            return None;
+        }
+
+        // 3. At least one layer hit a `HealthError` while the other (if any) is `Synced`.
+        let Some(prev) = self.last_synced else {
+            self.disarm();
+            return None;
+        };
+        let next_streak = self.streak.saturating_add(1);
+        if next_streak >= policy.readyz_error_threshold.get() {
+            self.disarm();
+            return None;
+        }
+
+        let retained = RetainedLocal {
+            el: matches!(el_raw, LayerRaw::Error).then_some(prev.el),
+            cl: matches!(cl_raw, Some(LayerRaw::Error))
+                .then_some(prev.cl)
+                .flatten(),
+            streak: next_streak,
+        };
+        if (matches!(cl_raw, Some(LayerRaw::Error)) && retained.cl.is_none())
+            || !evaluate_parts(policy, local, reference, Some(retained), || now).is_ready()
+        {
+            self.disarm();
+            return None;
+        }
+
+        // Advance `last_synced` with any layer that produced a fresh synced reading this poll.
+        self.last_synced = Some(LastSynced {
+            el: match el_raw {
+                LayerRaw::Synced(block) => block,
+                _ => prev.el,
+            },
+            cl: match cl_raw {
+                Some(LayerRaw::Synced(status)) => Some(status),
+                _ => prev.cl,
+            },
+        });
+        self.streak = next_streak;
+        Some(retained)
+    }
+
+    pub(super) fn on_reference_poll(
+        &mut self,
+        local: &LocalProbe,
+        prev_retained: Option<RetainedLocal>,
+        reference: &ReferenceProbe,
+        policy: HealthPolicy,
+        now: Option<u64>,
+    ) -> Option<RetainedLocal> {
+        // Reference ticks never advance the local error streak.
+        if !evaluate_parts(policy, local, Some(reference), prev_retained, || now).is_ready() {
+            self.disarm();
+            return None;
+        }
+        // If reference lag just recovered while local is already fresh synced, arm retention.
+        if prev_retained.is_none() && self.last_synced.is_none() {
+            self.last_synced = fresh_synced(classify_el(&local.el), classify_cl(local.cl.as_ref()));
+        }
+        prev_retained
+    }
+}
+
 pub(super) fn now_unix() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -288,7 +528,16 @@ pub(super) fn now_unix() -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-fn eval_el_syncing(el: &Result<ElBatchResult, HealthError>) -> ElSyncEval<'_> {
+pub(super) fn eval_el_syncing(
+    el: &Result<ElBatchResult, HealthError>,
+    retained: Option<(ElBlockResult, RetainedCount)>,
+) -> ElSyncEval<'_> {
+    if let Some((block, count)) = retained {
+        return ElSyncEval::Synced {
+            block: block.number,
+            retained: Some(count),
+        };
+    }
     let batch = match el {
         Ok(batch) => batch,
         Err(err) => return ElSyncEval::Err(MethodError("eth_syncing", err)),
@@ -304,29 +553,53 @@ fn eval_el_syncing(el: &Result<ElBatchResult, HealthError>) -> ElSyncEval<'_> {
             distance: *distance,
         },
         Ok(ElSyncingResult::Synced) => match &batch.block {
-            Ok(b) => ElSyncEval::Synced { block: b.number },
+            Ok(b) => ElSyncEval::Synced {
+                block: b.number,
+                retained: None,
+            },
             Err(err) => ElSyncEval::Err(MethodError("eth_getBlockByNumber", err)),
         },
     }
 }
 
-fn eval_cl_syncing(r: &Result<ClStatus, HealthError>) -> ClSyncEval<'_> {
+pub(super) fn eval_cl_syncing(
+    r: &Result<ClStatus, HealthError>,
+    retained: Option<(ClStatus, RetainedCount)>,
+) -> ClSyncEval<'_> {
+    if let Some((status, count)) = retained {
+        return ClSyncEval::Synced {
+            status,
+            retained: Some(count),
+        };
+    }
     match r {
         Err(e) => ClSyncEval::Err(MethodError("node/syncing", e)),
         Ok(s) if s.el_offline => ClSyncEval::ElOffline(s.head_slot),
         Ok(s) if s.is_syncing => ClSyncEval::Syncing(*s),
         Ok(s) if s.is_optimistic => ClSyncEval::Optimistic(*s),
-        Ok(s) => ClSyncEval::Synced(*s),
+        Ok(s) => ClSyncEval::Synced {
+            status: *s,
+            retained: None,
+        },
     }
 }
 
 fn eval_el_block_fresh(
     el: &Result<ElBatchResult, HealthError>,
+    retained: Option<ElBlockResult>,
     max_age: u64,
     now: Option<u64>,
 ) -> FreshEval<'_> {
-    match (el.as_ref().and_then(|batch| batch.block.as_ref()), now) {
-        (Err(err), _) => FreshEval::Err(MethodError("eth_getBlockByNumber", err)),
+    let block = match retained {
+        Some(block) => Ok(block),
+        None => el
+            .as_ref()
+            .and_then(|batch| batch.block.as_ref())
+            .copied()
+            .map_err(|err| MethodError("eth_getBlockByNumber", err)),
+    };
+    match (block, now) {
+        (Err(err), _) => FreshEval::Err(err),
         (Ok(_), None) => FreshEval::ClockUnavailable,
         (Ok(block), Some(now)) => FreshEval::Measured {
             kind: "block",
@@ -339,12 +612,20 @@ fn eval_el_block_fresh(
 
 fn eval_cl_slot_fresh(
     r: &Result<ClStatus, HealthError>,
+    retained: Option<ClStatus>,
     slot_clock: Option<SlotClock>,
     max_age: u64,
     now: Option<u64>,
 ) -> FreshEval<'_> {
-    match (r, slot_clock, now) {
-        (Err(err), _, _) => FreshEval::Err(MethodError("node/syncing", err)),
+    let status = match retained {
+        Some(status) => Ok(status),
+        None => r
+            .as_ref()
+            .copied()
+            .map_err(|err| MethodError("node/syncing", err)),
+    };
+    match (status, slot_clock, now) {
+        (Err(err), _, _) => FreshEval::Err(err),
         (Ok(s), None, _) => FreshEval::Disabled {
             head_slot: s.head_slot,
         },
@@ -388,14 +669,14 @@ mod tests {
                 timestamp: 1000,
             }),
         );
-        let e = eval_el_syncing(&ok);
+        let e = eval_el_syncing(&ok, None);
         assert_eval(e.is_ok(), e, true, "synced (block 42)");
 
         let broken_block = batch(
             Ok(ElSyncingResult::Synced),
             Err(HealthError::Rpc("db error".into())),
         );
-        let e_err = eval_el_syncing(&broken_block);
+        let e_err = eval_el_syncing(&broken_block, None);
         assert_eval(
             e_err.is_ok(),
             e_err,
@@ -413,7 +694,7 @@ mod tests {
             }),
             Err(HealthError::decode_msg("null block")),
         );
-        let e = eval_el_syncing(&null_block);
+        let e = eval_el_syncing(&null_block, None);
         assert_eval(e.is_ok(), e, false, "syncing (block 16, distance 16)");
         assert!(e.is_syncing());
         assert!(e.is_reachable());
@@ -428,7 +709,7 @@ mod tests {
                 timestamp: 1,
             }),
         );
-        let e = eval_el_syncing(&r);
+        let e = eval_el_syncing(&r, None);
         assert_eval(e.is_ok(), e, false, "eth_syncing: rpc error: boom");
         assert!(!e.is_reachable());
     }
@@ -442,7 +723,7 @@ mod tests {
             is_optimistic: false,
             el_offline: false,
         });
-        let e_ok = eval_cl_syncing(&r_ok);
+        let e_ok = eval_cl_syncing(&r_ok, None);
         assert_eval(e_ok.is_ok(), e_ok, true, "synced (slot 42, distance 0)");
 
         // Active syncing with `is_optimistic: true` stays `Syncing` (206-eligible).
@@ -453,7 +734,7 @@ mod tests {
             is_optimistic: true,
             el_offline: false,
         });
-        let e_sync = eval_cl_syncing(&r_sync);
+        let e_sync = eval_cl_syncing(&r_sync, None);
         assert_eval(
             e_sync.is_ok(),
             e_sync,
@@ -471,7 +752,7 @@ mod tests {
             is_optimistic: true,
             el_offline: false,
         });
-        let e_opt = eval_cl_syncing(&r_opt);
+        let e_opt = eval_cl_syncing(&r_opt, None);
         assert_eval(
             e_opt.is_ok(),
             e_opt,
@@ -489,7 +770,7 @@ mod tests {
             is_optimistic: true,
             el_offline: true,
         });
-        let e_off = eval_cl_syncing(&r_off);
+        let e_off = eval_cl_syncing(&r_off, None);
         assert_eval(e_off.is_ok(), e_off, false, "el_offline (slot 42)");
         assert!(!e_off.is_reachable());
     }
@@ -516,9 +797,11 @@ mod tests {
                     state,
                     errors: Vec::new(),
                 })),
+                retained: None,
             };
             let policy = HealthPolicy {
                 el_max_reference_lag: max_lag,
+                readyz_error_threshold: NonZeroU32::MIN,
                 strict: None,
                 slot_clock: None,
             };
@@ -592,7 +875,7 @@ mod tests {
                 timestamp: 0x3e2,
             }),
         );
-        let e = eval_el_block_fresh(&r, 60, Some(1000));
+        let e = eval_el_block_fresh(&r, None, 60, Some(1000));
         assert_eval(e.is_ok(), e, true, "block 5, age 6s");
     }
 
@@ -605,7 +888,7 @@ mod tests {
                 timestamp: 0x384,
             }),
         );
-        let e = eval_el_block_fresh(&r, 60, Some(1000));
+        let e = eval_el_block_fresh(&r, None, 60, Some(1000));
         assert_eval(e.is_ok(), e, false, "block 5 stale: 100s (max 60)");
     }
 
@@ -618,7 +901,7 @@ mod tests {
             is_optimistic: false,
             el_offline: false,
         });
-        let e = eval_cl_slot_fresh(&r, SlotClock::new(0, 12), 60, Some(9_999_999));
+        let e = eval_cl_slot_fresh(&r, None, SlotClock::new(0, 12), 60, Some(9_999_999));
         assert_eval(e.is_ok(), e, true, "slot 7 (age check disabled)");
     }
 
@@ -631,7 +914,7 @@ mod tests {
             is_optimistic: false,
             el_offline: false,
         });
-        let e = eval_cl_slot_fresh(&r, SlotClock::new(1000, 12), 60, Some(1300));
+        let e = eval_cl_slot_fresh(&r, None, SlotClock::new(1000, 12), 60, Some(1300));
         assert_eval(e.is_ok(), e, false, "slot 10 stale: 180s (max 60)");
     }
 
@@ -641,7 +924,7 @@ mod tests {
             Ok(ElSyncingResult::Synced),
             Err(HealthError::Rpc("rpc timeout".into())),
         );
-        let e = eval_el_block_fresh(&el_err, 60, None);
+        let e = eval_el_block_fresh(&el_err, None, 60, None);
         assert_eval(
             e.is_ok(),
             e,
@@ -656,12 +939,12 @@ mod tests {
                 timestamp: 0x3e2,
             }),
         );
-        let e = eval_el_block_fresh(&el_ok, 60, None);
+        let e = eval_el_block_fresh(&el_ok, None, 60, None);
         assert_eval(e.is_ok(), e, false, "system clock before unix epoch");
 
         let cl_err: Result<ClStatus, HealthError> = Err(HealthError::decode_msg("beacon down"));
         for slot_clock in [None, SlotClock::new(1000, 12)] {
-            let e = eval_cl_slot_fresh(&cl_err, slot_clock, 60, None);
+            let e = eval_cl_slot_fresh(&cl_err, None, slot_clock, 60, None);
             assert_eval(e.is_ok(), e, false, "node/syncing: decode: beacon down");
         }
 
@@ -672,14 +955,14 @@ mod tests {
             is_optimistic: false,
             el_offline: false,
         });
-        let disabled = eval_cl_slot_fresh(&cl_ok, None, 60, None);
+        let disabled = eval_cl_slot_fresh(&cl_ok, None, None, 60, None);
         assert_eval(
             disabled.is_ok(),
             disabled,
             true,
             "slot 7 (age check disabled)",
         );
-        let unavail = eval_cl_slot_fresh(&cl_ok, SlotClock::new(1000, 12), 60, None);
+        let unavail = eval_cl_slot_fresh(&cl_ok, None, SlotClock::new(1000, 12), 60, None);
         assert_eval(
             unavail.is_ok(),
             unavail,
@@ -698,5 +981,308 @@ mod tests {
     fn slot_age_saturates_on_garbage_head_slot() {
         let clock = SlotClock::new(1_606_824_023, 12).unwrap();
         assert_eq!(clock.slot_age(u64::MAX, 2_000_000_000), 0);
+    }
+
+    fn policy_with(threshold: u32) -> HealthPolicy {
+        HealthPolicy {
+            el_max_reference_lag: 1,
+            readyz_error_threshold: NonZeroU32::new(threshold).unwrap(),
+            strict: None,
+            slot_clock: None,
+        }
+    }
+
+    fn local_el(
+        syncing: Result<ElSyncingResult, HealthError>,
+        block: Result<ElBlockResult, HealthError>,
+    ) -> LocalProbe {
+        LocalProbe {
+            el: batch(syncing, block),
+            cl: None,
+        }
+    }
+
+    fn local_dual(
+        el: Result<ElBatchResult, HealthError>,
+        cl_status: Result<ClStatus, HealthError>,
+    ) -> LocalProbe {
+        LocalProbe {
+            el,
+            cl: Some(ClProbe {
+                status: cl_status,
+                peers: Ok(10),
+            }),
+        }
+    }
+
+    const fn cl_synced(head_slot: u64) -> ClStatus {
+        ClStatus {
+            head_slot,
+            sync_distance: 0,
+            is_syncing: false,
+            is_optimistic: false,
+            el_offline: false,
+        }
+    }
+
+    #[test]
+    fn local_error_gate_retains_transient_el_errors_until_threshold_and_fails_closed_on_cold_start()
+    {
+        let policy = policy_with(2);
+        let mut gate = LocalErrorGate::new();
+        let blk = |number| ElBlockResult {
+            number,
+            timestamp: 1_000,
+        };
+        let rpc_err = || {
+            local_el(
+                Ok(ElSyncingResult::Synced),
+                Err(HealthError::Rpc("tx not found".into())),
+            )
+        };
+
+        // Cold start fails closed immediately even with threshold = 2.
+        let cold = rpc_err();
+        let ret = gate.on_local_poll(&cold, None, policy, None);
+        assert!(ret.is_none());
+        assert!(!evaluate_parts(policy, &cold, None, ret, || None).is_ready());
+
+        // Healthy poll arms retention.
+        let ok100 = local_el(Ok(ElSyncingResult::Synced), Ok(blk(100)));
+        assert!(gate.on_local_poll(&ok100, None, policy, None).is_none());
+
+        // 1st transient error retains block 100 (`error 1/2`).
+        let err1 = rpc_err();
+        let ret1 = gate.on_local_poll(&err1, None, policy, None);
+        assert!(ret1.is_some());
+        let eval1 = evaluate_parts(policy, &err1, None, ret1, || None);
+        assert!(eval1.is_ready());
+        assert_eq!(
+            eval1.el_sync.to_string(),
+            "synced (block 100; retained, error 1/2)"
+        );
+
+        // Recovery resets streak; a later single error is retained again.
+        let ok101 = local_el(Ok(ElSyncingResult::Synced), Ok(blk(101)));
+        assert!(gate.on_local_poll(&ok101, None, policy, None).is_none());
+
+        let timeout = LocalProbe {
+            el: Err(HealthError::Timeout),
+            cl: None,
+        };
+        let ret_t = gate.on_local_poll(&timeout, None, policy, None);
+        let eval_t = evaluate_parts(policy, &timeout, None, ret_t, || None);
+        assert!(eval_t.is_ready());
+        assert_eq!(
+            eval_t.el_sync.to_string(),
+            "synced (block 101; retained, error 1/2)"
+        );
+
+        // 2nd consecutive error (even a different HealthError variant) reaches threshold and disarms.
+        let err2 = rpc_err();
+        let ret2 = gate.on_local_poll(&err2, None, policy, None);
+        assert!(ret2.is_none());
+        let eval2 = evaluate_parts(policy, &err2, None, ret2, || None);
+        assert!(!eval2.is_ready());
+        assert_eq!(
+            eval2.el_sync.to_string(),
+            "eth_getBlockByNumber: rpc error: tx not found"
+        );
+
+        // Subsequent errors remain disarmed until a fresh synced poll recovers.
+        assert!(gate.on_local_poll(&err2, None, policy, None).is_none());
+    }
+
+    #[test]
+    fn local_error_gate_disarms_on_explicit_unhealthy_and_never_promotes_not_ready() {
+        let blk = |number| ElBlockResult {
+            number,
+            timestamp: 1_000,
+        };
+
+        // 1. Explicit `eth_syncing: true` immediately disarms even mid-retention (`threshold = 3`).
+        let policy3 = policy_with(3);
+        let mut gate = LocalErrorGate::new();
+        let ok = local_el(Ok(ElSyncingResult::Synced), Ok(blk(100)));
+        gate.on_local_poll(&ok, None, policy3, None);
+        let err = local_el(Ok(ElSyncingResult::Synced), Err(HealthError::Timeout));
+        assert!(gate.on_local_poll(&err, None, policy3, None).is_some());
+        let syncing = local_el(Ok(ElSyncingResult::SyncingBool), Ok(blk(100)));
+        assert!(gate.on_local_poll(&syncing, None, policy3, None).is_none());
+        // Follow-up error must NOT reuse pre-syncing cached block.
+        assert!(gate.on_local_poll(&err, None, policy3, None).is_none());
+
+        // 2. While overall state is `not_ready` (CL syncing), a failing EL poll must NEVER
+        //    promote `not_ready (503)` -> `ready (200)` when CL finishes syncing.
+        let policy2 = policy_with(2);
+        let mut dual_gate = LocalErrorGate::new();
+        let cl_syncing = ClStatus {
+            is_syncing: true,
+            ..cl_synced(50)
+        };
+        let p0 = local_dual(
+            batch(Ok(ElSyncingResult::Synced), Ok(blk(100))),
+            Ok(cl_syncing),
+        );
+        assert!(dual_gate.on_local_poll(&p0, None, policy2, None).is_none());
+        let p1 = local_dual(Err(HealthError::Timeout), Ok(cl_synced(51)));
+        let ret1 = dual_gate.on_local_poll(&p1, None, policy2, None);
+        assert!(ret1.is_none());
+        assert!(!evaluate_parts(policy2, &p1, None, ret1, || None).is_ready());
+
+        // 3. Alternating EL error -> CL error increments one combined local streak (`2/2` -> 503).
+        let both_ok = local_dual(
+            batch(Ok(ElSyncingResult::Synced), Ok(blk(100))),
+            Ok(cl_synced(50)),
+        );
+        dual_gate.on_local_poll(&both_ok, None, policy2, None);
+        let el_err_cl_ok = local_dual(Err(HealthError::Timeout), Ok(cl_synced(51)));
+        let ret_el = dual_gate.on_local_poll(&el_err_cl_ok, None, policy2, None);
+        let eval_el = evaluate_parts(policy2, &el_err_cl_ok, None, ret_el, || None);
+        assert!(eval_el.is_ready());
+        assert_eq!(
+            eval_el.el_sync.to_string(),
+            "synced (block 100; retained, error 1/2)"
+        );
+        assert_eq!(
+            eval_el.cl_sync.unwrap().to_string(),
+            "synced (slot 51, distance 0)"
+        );
+        let el_ok_cl_err = local_dual(
+            batch(Ok(ElSyncingResult::Synced), Ok(blk(101))),
+            Err(HealthError::Timeout),
+        );
+        let ret_cl = dual_gate.on_local_poll(&el_ok_cl_err, None, policy2, None);
+        assert!(ret_cl.is_none());
+        assert!(!evaluate_parts(policy2, &el_ok_cl_err, None, ret_cl, || None).is_ready());
+
+        // 4. With `threshold = 3`, a fresh CL sample collected during an EL error is carried
+        //    forward if both layers fail on the next poll (`slot 51`, not stale `slot 50`).
+        let mut gate3 = LocalErrorGate::new();
+        gate3.on_local_poll(&both_ok, None, policy3, None);
+        assert!(
+            gate3
+                .on_local_poll(&el_err_cl_ok, None, policy3, None)
+                .is_some()
+        );
+        let both_err = local_dual(Err(HealthError::Timeout), Err(HealthError::Timeout));
+        let ret_both = gate3.on_local_poll(&both_err, None, policy3, None);
+        let eval_both = evaluate_parts(policy3, &both_err, None, ret_both, || None);
+        assert!(eval_both.is_ready());
+        assert_eq!(
+            eval_both.el_sync.to_string(),
+            "synced (block 100; retained, error 2/3)"
+        );
+        assert_eq!(
+            eval_both.cl_sync.unwrap().to_string(),
+            "synced (slot 51, distance 0; retained, error 2/3)"
+        );
+    }
+
+    #[test]
+    fn local_error_gate_reference_ticks_preserve_streak_and_lag_disarms() {
+        use super::super::reference::ReferenceState;
+
+        let policy = policy_with(2);
+        let mut gate = LocalErrorGate::new();
+        let ref_probe = |block_lag| ReferenceProbe {
+            state: ReferenceState::Active(ReferenceSample {
+                block_number: 100 + block_lag,
+                block_lag,
+            }),
+            errors: Vec::new(),
+        };
+        let ok = local_el(
+            Ok(ElSyncingResult::Synced),
+            Ok(ElBlockResult {
+                number: 100,
+                timestamp: 1_000,
+            }),
+        );
+        let err = local_el(Ok(ElSyncingResult::Synced), Err(HealthError::Timeout));
+        let ref_ok = ref_probe(0);
+        let ref_lag = ref_probe(5);
+
+        gate.on_local_poll(&ok, Some(&ref_ok), policy, None);
+        let ret1 = gate.on_local_poll(&err, Some(&ref_ok), policy, None);
+        assert_eq!(ret1.unwrap().streak, 1);
+
+        // Multiple healthy reference ticks must NOT advance local streak.
+        let ret_after_ref = gate.on_reference_poll(&err, ret1, &ref_ok, policy, None);
+        assert_eq!(ret_after_ref.unwrap().streak, 1);
+        let ret_after_ref2 = gate.on_reference_poll(&err, ret_after_ref, &ref_ok, policy, None);
+        assert_eq!(ret_after_ref2.unwrap().streak, 1);
+
+        // Reference lag exceeding max disarms retention immediately.
+        let ret_lag = gate.on_reference_poll(&err, ret_after_ref2, &ref_lag, policy, None);
+        assert!(ret_lag.is_none());
+
+        // Reference recovering while EL is still erroring must NOT flip back to ready.
+        let ret_recover_while_err = gate.on_reference_poll(&err, ret_lag, &ref_ok, policy, None);
+        assert!(ret_recover_while_err.is_none());
+        assert!(
+            !evaluate_parts(policy, &err, Some(&ref_ok), ret_recover_while_err, || None).is_ready()
+        );
+
+        // Fresh synced local while reference lags -> reference recovers -> retention re-arms.
+        assert!(
+            gate.on_local_poll(&ok, Some(&ref_lag), policy, None)
+                .is_none()
+        );
+        assert!(
+            gate.on_reference_poll(&ok, None, &ref_ok, policy, None)
+                .is_none()
+        );
+        let ret_rearmed = gate.on_local_poll(&err, Some(&ref_ok), policy, None);
+        assert_eq!(ret_rearmed.unwrap().streak, 1);
+    }
+
+    #[test]
+    fn local_error_gate_strict_freshness_evaluates_retained_block_age_live() {
+        const TS: u64 = 1_700_000_000;
+        let policy = HealthPolicy {
+            strict: Some(crate::config::StrictFreshness {
+                el_max_block_age_secs: 60,
+                cl_max_slot_age_secs: 60,
+            }),
+            ..policy_with(3)
+        };
+        let mut gate = LocalErrorGate::new();
+        let ok = local_el(
+            Ok(ElSyncingResult::Synced),
+            Ok(ElBlockResult {
+                number: 100,
+                timestamp: TS,
+            }),
+        );
+        let err = local_el(Ok(ElSyncingResult::Synced), Err(HealthError::Timeout));
+
+        // Armed at age 59s.
+        assert!(
+            gate.on_local_poll(&ok, None, policy, Some(TS + 59))
+                .is_none()
+        );
+
+        // 1st error at age 60s retains block 100 and remains fresh.
+        let ret1 = gate.on_local_poll(&err, None, policy, Some(TS + 60));
+        assert!(ret1.is_some());
+        let eval_at_60 = evaluate_parts(policy, &err, None, ret1, || Some(TS + 60));
+        assert!(eval_at_60.is_ready());
+        assert_eq!(
+            eval_at_60.el_block_fresh.unwrap().to_string(),
+            "block 100, age 60s"
+        );
+
+        // Live `/readyz` read 1 second later sees age 61s > 60s -> immediately not ready.
+        let eval_at_61 = evaluate_parts(policy, &err, None, ret1, || Some(TS + 61));
+        assert!(!eval_at_61.is_ready());
+        assert_eq!(
+            eval_at_61.el_block_fresh.unwrap().to_string(),
+            "block 100 stale: 61s (max 60)"
+        );
+
+        // Next local poll at age 61s disarms even though streak (2) < threshold (3).
+        let ret2 = gate.on_local_poll(&err, None, policy, Some(TS + 61));
+        assert!(ret2.is_none());
     }
 }

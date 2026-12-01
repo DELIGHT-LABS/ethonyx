@@ -427,6 +427,7 @@ mod tests {
         Probe {
             local: Arc::new(local),
             reference: reference.map(Arc::new),
+            retained: None,
         }
     }
 
@@ -760,6 +761,7 @@ mod tests {
 
         let default_policy = crate::config::HealthPolicy {
             el_max_reference_lag: 1,
+            readyz_error_threshold: std::num::NonZeroU32::MIN,
             strict: None,
             slot_clock: None,
         };
