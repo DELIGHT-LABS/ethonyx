@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- next-header -->
 ## [Unreleased] - ReleaseDate
 
+## [0.4.1] - 2026-12-01
+
 ### Fixed
 
 - Accept non-negative JSON integers in addition to canonical `0x`-prefixed hex quantity strings for EL `net_peerCount` health probes (supporting Ethermint / Cosmos EVM nodes without recording decode errors or omitting `el.peers` and `ethonyx_upstream_peers{layer="el"}`, while keeping negative values, floats, malformed strings, and non-`net_peerCount` quantities strictly fail-closed).
