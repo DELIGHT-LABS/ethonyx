@@ -65,8 +65,9 @@ won't drop every backend out of the load balancer at once.
 Always `200`. Reports each live EL (and optional CL / Reference) value as a machine-readable
 field for your monitoring stack to threshold; it applies no thresholds and renders no verdict.
 A signal whose upstream call failed is omitted and the error is recorded under
-that layer's `errors` array (`net_peerCount` `-32601 Method not found` is silently omitted
-on chains that do not implement the `net` namespace).
+that layer's `errors` array (`net_peerCount` accepts both canonical `0x`-prefixed
+hex strings and non-negative JSON integers returned by Cosmos EVM / Ethermint nodes,
+and silently omits `-32601 Method not found` on chains without the `net` namespace).
 
 | Field                                              | Source                                |
 |----------------------------------------------------|---------------------------------------|
