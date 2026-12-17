@@ -397,7 +397,7 @@ mod tests {
             }
         }));
 
-        let https = build_https_connector();
+        let https = build_https_connector().unwrap();
         let target = HttpTarget::new_el(
             HttpUpstream::parse("--el-http-url", &format!("http://{addr}")).unwrap(),
             false,
@@ -482,7 +482,7 @@ mod tests {
             }
         }));
 
-        let https = build_https_connector();
+        let https = build_https_connector().unwrap();
         let make_target = || {
             HttpTarget::new_el(
                 HttpUpstream::parse("--el-http-url", &format!("http://{addr}")).unwrap(),
@@ -631,7 +631,7 @@ mod tests {
             }
         }));
 
-        let https = build_https_connector();
+        let https = build_https_connector().unwrap();
         let target = HttpTarget::new_el(
             HttpUpstream::parse("--el-http-url", &format!("http://{addr}")).unwrap(),
             false,

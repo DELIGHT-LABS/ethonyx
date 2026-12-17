@@ -117,8 +117,8 @@ impl CoreState {
     pub(crate) async fn start(
         core: CoreConfig,
         metrics: Arc<ServerMetrics>,
-    ) -> (Arc<Self>, Option<HealthPoller>) {
-        Self::start_with_https(build_https_connector(), core, metrics).await
+    ) -> Result<(Arc<Self>, Option<HealthPoller>), rustls::Error> {
+        Ok(Self::start_with_https(build_https_connector()?, core, metrics).await)
     }
 
     async fn start_with_https(
@@ -171,7 +171,7 @@ impl ProxyState {
         core: CoreConfig,
         proxy: ProxyConfig,
         metrics: Arc<ServerMetrics>,
-    ) -> (Arc<Self>, Option<HealthPoller>) {
+    ) -> Result<(Arc<Self>, Option<HealthPoller>), rustls::Error> {
         let ProxyConfig {
             opts,
             max_connections,
@@ -181,7 +181,7 @@ impl ProxyState {
             mock_cl_node_health,
         } = proxy;
 
-        let (https, ws_tls) = build_connectors(el_ws.as_ref().is_some_and(WsUpstream::is_tls));
+        let (https, ws_tls) = build_connectors(el_ws.as_ref().is_some_and(WsUpstream::is_tls))?;
         let (core, poller) = CoreState::start_with_https(https, core, metrics).await;
         let el_ws = el_ws.map(|upstream| WsTarget {
             upstream,
@@ -194,7 +194,7 @@ impl ProxyState {
         };
         let conn_limit = ConnLimit::new(max_connections);
 
-        (
+        Ok((
             Arc::new(Self {
                 core,
                 opts,
@@ -203,7 +203,7 @@ impl ProxyState {
                 conn_limit,
             }),
             poller,
-        )
+        ))
     }
 
     /// Try to claim a `--max-connections` permit without blocking, incrementing

@@ -235,7 +235,7 @@ fn init_otel(
     rt: tokio::runtime::Handle,
 ) -> Result<Telemetry, crate::BoxError> {
     let (shutdown_tx, shutdown) = crate::lifecycle::shutdown_channel();
-    let (trace_client, metric_client) = client::build_signal_clients(rt, shutdown, enable_traces);
+    let (trace_client, metric_client) = client::build_signal_clients(rt, shutdown, enable_traces)?;
     let metric_timeout = metric_client.timeout();
     let meter_exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()

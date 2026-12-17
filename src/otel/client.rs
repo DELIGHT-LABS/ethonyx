@@ -75,8 +75,8 @@ pub(super) fn build_signal_clients(
     rt: tokio::runtime::Handle,
     shutdown: Shutdown,
     enable_traces: bool,
-) -> (Option<OtlpHyperClient>, OtlpHyperClient) {
-    let client = crate::transport::build_otlp_client();
+) -> Result<(Option<OtlpHyperClient>, OtlpHyperClient), rustls::Error> {
+    let client = crate::transport::build_otlp_client()?;
     let trace_client = enable_traces.then(|| OtlpHyperClient {
         client: client.clone(),
         rt: rt.clone(),
@@ -89,7 +89,7 @@ pub(super) fn build_signal_clients(
         timeout: resolve_timeout("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"),
         shutdown,
     };
-    (trace_client, metric_client)
+    Ok((trace_client, metric_client))
 }
 
 impl HttpClient for OtlpHyperClient {
@@ -197,7 +197,7 @@ mod tests {
 
     fn test_client(timeout: Duration, shutdown: Shutdown) -> OtlpHyperClient {
         OtlpHyperClient {
-            client: crate::transport::build_otlp_client(),
+            client: crate::transport::build_otlp_client().unwrap(),
             rt: tokio::runtime::Handle::current(),
             timeout,
             shutdown,

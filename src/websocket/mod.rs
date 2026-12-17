@@ -645,7 +645,8 @@ mod tests {
             parsed.mode.into_proxy().unwrap(),
             crate::metrics::ServerMetrics::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
         let tcp_permit = state.try_acquire_permit().unwrap();
         let (_shutdown_tx, lifecycle, _drain) = crate::lifecycle::channel();
         let ws_conn = WsConn::new(tcp_permit, lifecycle.clone());
@@ -702,7 +703,8 @@ mod tests {
             unlimited.mode.into_proxy().unwrap(),
             crate::metrics::ServerMetrics::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
         let unlimited_conn = WsConn::new(
             unlimited_state.try_acquire_permit().unwrap(),
             lifecycle.clone(),

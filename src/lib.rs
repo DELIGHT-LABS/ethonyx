@@ -110,7 +110,7 @@ impl Prepared {
         let metrics = metrics::ServerMetrics::new(telemetry.metrics(!mode.is_probe_only()));
         let (bound_mode, poller) = match mode {
             config::RuntimePlan::ProbeOnly { admin } => {
-                let (state, poller) = CoreState::start(core, metrics).await;
+                let (state, poller) = CoreState::start(core, metrics).await?;
                 log_startup(mode_label, &state, None, None, el_references);
                 // No `.await` follows a failed bind: `Prepared::run` races `self.bind()`
                 // against `shutdown`, so returning immediately via `?` ensures a concurrent
@@ -131,7 +131,7 @@ impl Prepared {
                 admin,
                 proxy,
             } => {
-                let (state, poller) = ProxyState::start(core, *proxy, metrics).await;
+                let (state, poller) = ProxyState::start(core, *proxy, metrics).await?;
                 log_startup(
                     mode_label,
                     &state.core,

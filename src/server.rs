@@ -815,7 +815,9 @@ mod tests {
         ]);
         let validated = cfg.parse_validated().unwrap();
         let (state, _poller) =
-            CoreState::start(validated.core, crate::metrics::ServerMetrics::disabled()).await;
+            CoreState::start(validated.core, crate::metrics::ServerMetrics::disabled())
+                .await
+                .unwrap();
         state
     }
 

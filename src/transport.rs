@@ -75,13 +75,15 @@ fn configure_client_builder(
     builder
 }
 
-fn build_tls_config() -> rustls::ClientConfig {
+fn build_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     use hyper_rustls::ConfigBuilderExt;
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    rustls::ClientConfig::builder()
-        .with_webpki_roots()
-        .with_no_client_auth()
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_webpki_roots()
+    .with_no_client_auth())
 }
 
 fn wrap_https_connector(tls: rustls::ClientConfig) -> Https {
@@ -95,22 +97,24 @@ fn wrap_https_connector(tls: rustls::ClientConfig) -> Https {
 }
 
 /// Build an HTTPS-capable HTTP/1.1+HTTP/2 connector using WebPKI roots.
-pub(crate) fn build_https_connector() -> Https {
-    wrap_https_connector(build_tls_config())
+pub(crate) fn build_https_connector() -> Result<Https, rustls::Error> {
+    build_tls_config().map(wrap_https_connector)
 }
 
 /// Build one WebPKI TLS configuration per server instance so its `https://` and
 /// `wss://` upstreams share root certificates and one session-resumption store, while
 /// `wss://` keeps ALPN empty (strictly HTTP/1.1 `Upgrade`) and `ws://` uses
 /// [`tokio_tungstenite::Connector::Plain`].
-pub(crate) fn build_connectors(ws_is_tls: bool) -> (Https, tokio_tungstenite::Connector) {
-    let base_tls = build_tls_config();
+pub(crate) fn build_connectors(
+    ws_is_tls: bool,
+) -> Result<(Https, tokio_tungstenite::Connector), rustls::Error> {
+    let base_tls = build_tls_config()?;
     let ws_tls = if ws_is_tls {
         tokio_tungstenite::Connector::Rustls(Arc::new(base_tls.clone()))
     } else {
         tokio_tungstenite::Connector::Plain
     };
-    (wrap_https_connector(base_tls), ws_tls)
+    Ok((wrap_https_connector(base_tls), ws_tls))
 }
 
 pub(crate) fn build_client(https: Https) -> ProxyClient {
@@ -119,15 +123,19 @@ pub(crate) fn build_client(https: Https) -> ProxyClient {
 
 #[cfg(test)]
 pub(crate) fn build_https_client() -> ProxyClient {
-    build_client(wrap_https_connector(build_tls_config()))
+    build_client(wrap_https_connector(
+        build_tls_config().expect("default aws-lc-rs TLS config"),
+    ))
 }
 
 /// Build a WebPKI HTTPS client for OTLP export whose connection-driver tasks run
 /// with [`tracing::dispatcher::Dispatch::none`].
 #[cfg(feature = "otel")]
-pub(crate) fn build_otlp_client() -> ProxyClient {
-    configure_client_builder(Client::builder(NoSubscriberExecutor))
-        .build(wrap_https_connector(build_tls_config()))
+pub(crate) fn build_otlp_client() -> Result<ProxyClient, rustls::Error> {
+    Ok(
+        configure_client_builder(Client::builder(NoSubscriberExecutor))
+            .build(wrap_https_connector(build_tls_config()?)),
+    )
 }
 
 /// Cleartext-only HTTP/2 prior-knowledge (`h2c`) client for probed `http://` EL upstreams,
@@ -529,7 +537,7 @@ mod tests {
 
     #[test]
     fn h2c_mode_is_conservative_until_confirmed() {
-        let https = build_https_connector();
+        let https = build_https_connector().unwrap();
         let el = HttpTransport::new_el(false, false, &https);
         assert!(!el.uses_h2c_client());
         assert_eq!(el.label(), "http/1.1");
@@ -548,13 +556,14 @@ mod tests {
 
     #[test]
     fn wss_connector_advertises_no_alpn_and_ws_stays_plain() {
-        let (_, wss) = build_connectors(true);
+        let (_, wss) = build_connectors(true).unwrap();
         let tokio_tungstenite::Connector::Rustls(config) = wss else {
             panic!("wss:// needs a rustls connector");
         };
         assert!(config.alpn_protocols.is_empty());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
         assert!(matches!(
-            build_connectors(false).1,
+            build_connectors(false).unwrap().1,
             tokio_tungstenite::Connector::Plain
         ));
     }
