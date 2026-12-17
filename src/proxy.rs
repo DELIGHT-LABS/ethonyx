@@ -996,7 +996,8 @@ mod tests {
             http_only.mode.into_proxy().unwrap(),
             crate::metrics::ServerMetrics::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
         let http_permit = http_state.try_acquire_permit().unwrap();
         let (_tx2, lc2, drain2) = crate::lifecycle::channel();
         let http_conn = Connection::new(
@@ -1030,7 +1031,8 @@ mod tests {
             unlimited.mode.into_proxy().unwrap(),
             crate::metrics::ServerMetrics::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(unlimited_state.conn_limit.max(), None);
         assert_eq!(unlimited_state.conn_limit.available_permits(), None);
         let _u1 = unlimited_state.try_acquire_permit().unwrap();
@@ -1050,8 +1052,9 @@ mod tests {
             "--trust-upstream",
         ]);
         let parsed = cfg.parse_validated().unwrap();
-        let (state, _) =
-            CoreState::start(parsed.core, crate::metrics::ServerMetrics::disabled()).await;
+        let (state, _) = CoreState::start(parsed.core, crate::metrics::ServerMetrics::disabled())
+            .await
+            .unwrap();
         state.metrics.inc_saturated();
 
         for (head, has_body) in [(false, true), (true, false)] {
@@ -1089,8 +1092,9 @@ mod tests {
         ])
         .parse_validated()
         .unwrap();
-        let (state, _) =
-            CoreState::start(parsed.core, crate::metrics::ServerMetrics::disabled()).await;
+        let (state, _) = CoreState::start(parsed.core, crate::metrics::ServerMetrics::disabled())
+            .await
+            .unwrap();
         state.metrics.inc_saturated();
 
         // GET/HEAD probes (including query strings) succeed on H1 and H2.
@@ -1198,7 +1202,8 @@ mod tests {
             parsed.mode.into_proxy().unwrap(),
             crate::metrics::ServerMetrics::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
         let cl_beacon = &state
             .core
             .cl
@@ -1343,7 +1348,8 @@ mod tests {
             default_cl.mode.into_proxy().unwrap(),
             crate::metrics::ServerMetrics::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
         let plain_beacon = &default_state
             .core
             .cl
